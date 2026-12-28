@@ -1,0 +1,18 @@
+# stark-innocence-verifier
+
+Compact Goldilocks FRI/STARK verifier for the 5-field innocence statement [stateRoot, aspRoot, nullifierHash, withdrawnValue, contextHash].
+
+## Commands
+
+- cd protocol/contracts && forge test
+- cd protocol/sdk && tsx --test test/stark.test.ts
+- cd protocol/contracts && slither . --fail-high
+
+## Interface
+
+IInnocenceVerifier.verify(bytes proof, uint256[5] pubSignals) returns (bool)
+StarkInnocenceVerifier.verifyBatch(bytes proof, uint256[5][] pubSignals) returns (bool)
+
+## Limits
+
+Prototype: depth-4 Goldilocks Poseidon trees, not zero knowledge, about 19.8M gas per verification.
