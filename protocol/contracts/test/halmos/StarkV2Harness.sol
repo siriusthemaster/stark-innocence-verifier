@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {StarkInnocenceVerifier} from "../../src/StarkInnocenceVerifier.sol";
+import {StarkSweepBench} from "../../src/StarkSweepBench.sol";
 
 /// @dev Exposes internal verifier helpers for symbolic checks. Test only.
 contract StarkV2Harness is StarkInnocenceVerifier {
@@ -38,4 +39,9 @@ contract StarkV2Harness is StarkInnocenceVerifier {
     function es(uint256 a, uint256 b) external pure returns (uint256) {
         return _es(a, b);
     }
+}
+
+/// @dev Test-side subclass so the halmos suite can create the sweep harness with a plain CREATE.
+contract StarkSweepBenchHarness is StarkSweepBench {
+    constructor(address verifier) StarkSweepBench(verifier) {}
 }

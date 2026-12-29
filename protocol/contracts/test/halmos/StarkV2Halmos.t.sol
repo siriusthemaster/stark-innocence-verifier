@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {StarkV2Harness} from "./StarkV2Harness.sol";
+import {StarkV2Harness, StarkSweepBenchHarness} from "./StarkV2Harness.sol";
 
 /// @dev Halmos symbolic checks (run from protocol/contracts: halmos). Forge does not run check_ functions.
 contract StarkV2HalmosTest {
     uint256 internal constant P = 0xFFFFFFFF00000001;
     uint256 internal constant M64 = 0xFFFFFFFFFFFFFFFF;
     StarkV2Harness internal h;
+    StarkSweepBenchHarness internal bench;
 
     function setUp() public {
         h = new StarkV2Harness();
+        bench = new StarkSweepBenchHarness(address(h));
     }
 
     // ------------------------------------------------------------------ length and header
@@ -83,5 +85,23 @@ contract StarkV2HalmosTest {
         assert(s >> 64 == addmod(a0, b0, P) && s & M64 == addmod(a1, b1, P));
         assert(d >> 64 == addmod(a0, P - b0, P) && d & M64 == addmod(a1, P - b1, P));
         assert(s >> 128 == 0 && d >> 128 == 0);
+    }
+
+    // ------------------------------------------------------------------ sweep harness prechecks
+    /// @dev The harness digest precheck is exactly the limb rule: every 64-bit limb below p.
+    function check_benchDigestCanonical(uint256 d) public view {
+        bool spec = true;
+        for (uint256 i = 0; i < 4; i++) {
+            if (((d >> (64 * i)) & M64) >= P) spec = false;
+        }
+        assert(bench.isCanonicalDigest(d) == spec);
+    }
+
+    /// @dev The harness prechecks accept a digest and value exactly when the verifier statement check does,
+    ///      so the harness never rejects a statement the verifier could accept.
+    function check_benchPrecheckMatchesVerifier(uint256 d, uint256 value, uint256 ctx) public view {
+        uint256[5] memory s = [d, d, d, value, ctx];
+        bool bench_ = bench.isCanonicalDigest(d) && value < bench.MAX_VALUE();
+        assert(h.statementOk(s) == bench_);
     }
 }

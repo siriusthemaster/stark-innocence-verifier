@@ -66,7 +66,7 @@ contract StarkSweepBench {
     /// @notice True if every 64-bit limb of the packed digest is below the Goldilocks prime.
     function isCanonicalDigest(uint256 d) public pure returns (bool) {
         for (uint256 i = 0; i < 4; ++i) {
-            if (((d >> (64 * i)) & 0xFFFFFFFFFFFFFFFF) >= GOLDILOCKS_P) return false;
+            if (((d >> (64 * i)) & type(uint64).max) >= GOLDILOCKS_P) return false;
         }
         return true;
     }
