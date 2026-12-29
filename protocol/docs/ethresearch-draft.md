@@ -1,5 +1,7 @@
 # Migrating Ethereum Privacy Pools off BN254 Without Migrating Pool State
 
+Note: this draft describes the earlier v1 prototype (single 64-bit digests, about 19.8M gas). The current proof format v2 and its measured size and gas are in the repository README and `docs/v2-parameters.md`.
+
 ## Summary
 
 Privacy Pools innocence proofs today are BN254 Groth16 proofs. The pool stores an immutable verifier, so changing the proof system means deploying a new pool. The pool already calls the verifier through a proof-system-agnostic interface:

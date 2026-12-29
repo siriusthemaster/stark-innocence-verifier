@@ -1,19 +1,20 @@
 # stark-innocence-verifier
 
-Compact Goldilocks FRI/STARK verifier for the 5-field innocence statement [stateRoot, aspRoot, nullifierHash, withdrawnValue, contextHash].
+Compact Goldilocks FRI/STARK verifier (proof format v2, SIV2-A) for the 5-field innocence statement [stateRoot, aspRoot, nullifierHash, withdrawnValue, contextHash].
 
 ## Commands
 
 - cd protocol/contracts && forge test
-- cd protocol/sdk && npm test (SDK, proof format v2)
-- cd protocol/sdk && npm run fixtures:check
+- cd protocol && ./scripts/forge-seeded.sh
+- cd protocol/sdk && npm test && npm run fixtures:check && npm run vectors:check
+- cd protocol/contracts && halmos
 - cd protocol/contracts && slither . --fail-high
 
 ## Interface
 
 IInnocenceVerifier.verify(bytes proof, uint256[5] pubSignals) returns (bool)
-StarkInnocenceVerifier.verifyBatch(bytes proof, uint256[5][] pubSignals) returns (bool)
+StarkInnocenceVerifier.verifyBatch(bytes proof, uint256[5][] pubSignals) returns (bool), 1 to 3 statements
 
 ## Limits
 
-Prototype: depth-4 Goldilocks Poseidon trees, not zero knowledge, about 19.8M gas per verification.
+Prototype: depth-4 Goldilocks Poseidon2 trees, not zero knowledge, not the deployed pool hash. Measured 3,929,421 transaction gas for one verification (87,806-byte proof), below the EIP-7825 cap. Soundness about 107 bits conjectured and about 61 bits proven (PAPER).

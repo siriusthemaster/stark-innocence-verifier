@@ -1,6 +1,6 @@
 # stark-innocence-verifier v2 parameters (draft)
 
-Status: the SDK prover and verifier for SIV2-A exist in `protocol/sdk` (see "SDK implementation" below), and the Solidity verifier `protocol/contracts/src/StarkInnocenceVerifier.sol` verifies SIV2-A (see "Solidity verifier" below). The size and gas section keeps the MODEL figures for comparison; the measured figures are in the Solidity section.
+Status: the SDK prover and verifier for SIV2-A exist in `protocol/sdk` (see "SDK implementation" below), the Solidity verifier `protocol/contracts/src/StarkInnocenceVerifier.sol` verifies SIV2-A (see "Solidity verifier" below), and the sweep harness and README use the v2 statement encoding and measured numbers (see "Integration" below). The size and gas section keeps the MODEL figures for comparison; the measured figures are in the Solidity section.
 
 Labels used below:
 
@@ -230,18 +230,22 @@ Implementation notes:
 
 Agreement with the SDK: the verifier accepts the four SDK fixtures, and returns the SDK verdict on 164 deterministic mutation vectors (every proof section, non-canonical elements, lengths, statements, batch order) and on 4 adversarial proofs from the SDK prover test hooks (trace columns that are not low degree, weak grinding). The vectors come from `protocol/sdk/generate-mutations.ts` (`npm run vectors`, `npm run vectors:check`).
 
-Gas, measured locally (forge 1.10.1, solc 0.8.28, via_ir, optimizer 10000 runs, cancun) on the SDK fixtures. Transaction gas = 21,000 + call data (4 per zero byte, 16 per non-zero byte) + execution, or the EIP-7623 floor if higher (it is not higher for any row). The same single, batch 2 and batch 3 calls sent as transactions to a local anvil node gave the same receipt gas. "All non-zero" prices every call data byte at 16.
+Gas, measured locally (forge 1.10.1, solc 0.8.28, via_ir, optimizer 10000 runs, cancun) on the SDK fixtures. Transaction gas = 21,000 + call data (4 per zero byte, 16 per non-zero byte) + execution, or the EIP-7623 floor if higher (it is not higher for any row). The same four calls sent as transactions to a local anvil node (`--hardfork prague` and `--hardfork osaka`, verifier and `StarkSweepBench` deployed with plain CREATE from the default anvil deployer at nonces 0 and 1) gave the same receipt gas. The sweep fixture is proved for that harness address. "All non-zero" prices every call data byte at 16.
 
 | Call | Proof bytes | Call data bytes | Execution gas | Transaction gas | All non-zero | Headroom under 16,777,216 |
 | --- | --- | --- | --- | --- | --- | --- |
 | verify single | 87,806 | 88,036 | 2,518,301 | 3,929,421 | 3,947,877 | 12,829,339 |
 | verifyBatch 2 | 107,934 | 108,388 | 3,376,245 | 5,111,221 | 5,131,453 | 11,645,763 |
 | verifyBatch 3 | 128,062 | 128,676 | 4,231,114 | 6,288,958 | 6,310,930 | 10,466,286 |
-| sweep through StarkSweepBench | 87,806 | 88,100 | 2,649,948 | 4,061,336 | 4,080,548 | 12,696,668 |
+| sweep through StarkSweepBench | 87,806 | 88,100 | 2,649,280 | 4,061,328 | 4,079,880 | 12,697,336 |
 
 All four are below the EIP-7825 cap of 16,777,216 with more than 10M of headroom, and below the MODEL figures above. Batch 4 is not accepted (MAX_BATCH = 3), as decided above.
 
-Halmos checks (`halmos` in `protocol/contracts`): exact length formula, header and verify rejection for every symbolic proof of a wrong length (lengths 0, 6, 65, 1024 and each exact length and its neighbours), statement canonicality (digest limbs below p, value below 2^128), extension value reads accepted only when both coordinates are below p, squeezed challenges canonical, query indices in range, extension add and sub canonical.
+Halmos checks (`halmos` in `protocol/contracts`, 11 checks): exact length formula, header and verify rejection for every symbolic proof of a wrong length (lengths 0, 6, 65, 1024 and each exact length and its neighbours), statement canonicality (digest limbs below p, value below 2^128), extension value reads accepted only when both coordinates are below p, squeezed challenges canonical, query indices in range, extension add and sub canonical, and the sweep harness prechecks (digest limb rule, and harness prechecks accept a statement exactly when the verifier statement check does).
+
+## Integration (MEASURED)
+
+`StarkSweepBench` checks the v2 statement encoding before it calls the verifier: registered roots and the nullifier hash must be canonical packed digests and the value must be below 2^128 (`BadParams` otherwise). It keeps the pool's staticcall verification and contextHash formula. The README parameter, size and gas tables now describe SIV2-A with the measured figures above, and the README limits section states the v2 bounds and the limits that remain (listed below).
 
 ## Out of scope for v2
 
@@ -255,4 +259,4 @@ Halmos checks (`halmos` in `protocol/contracts`): exact length formula, header a
 
 1. SDK prover and verifier for SIV2-A, with known-answer vectors for Poseidon2, negative tests (tampered values, a trace column that is not low degree, grinding below target, v1 proof rejected) and deterministic fixtures.
 2. Solidity verifier for SIV2-A, accepting exactly the SDK fixtures, with the exact length precheck, calldata reads, scratch hashing and batched inversions; Foundry gas tests against the cap; Halmos checks for length and canonical field rejection.
-3. Integration: sweep harness, README tables replaced by measured numbers, full local gates.
+3. Integration: sweep harness, README tables replaced by measured numbers, full local gates. Done (see "Integration").
