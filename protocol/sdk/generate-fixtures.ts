@@ -3,8 +3,8 @@
 //   node --experimental-transform-types generate-fixtures.ts           writes the fixture file
 //   node --experimental-transform-types generate-fixtures.ts --check   regenerates and fails on any difference
 //
-// The v1 fixture file (stark_proofs.json) is left untouched: the v1 Solidity verifier still reads it, and
-// the v2 SDK uses its proofs only as rejection vectors.
+// The v1 fixture file (stark_proofs.json) is left untouched: the v2 SDK and the v2 Solidity verifier use
+// its proofs only as rejection vectors.
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { demoInstance, statementArray, type Statement, type Witness } from "./src/air.ts";
 import {
@@ -16,9 +16,11 @@ export const FIXTURE_PATH = new URL("../contracts/test/fixtures/stark_v2_proofs.
 
 const BN = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 
-// Harness context: chain id 31337, harness address from HARNESS (default zero address), as for v1.
+// Harness context: chain id 31337 and the harness address from HARNESS. The default is the address of the
+// second contract created by the default local anvil deployer (nonce 1, after the verifier at nonce 0), so
+// the sweep fixture also verifies against a plain local anvil deployment of verifier then StarkSweepBench.
 const chainId = 31337n;
-const harness = process.env.HARNESS ?? "0x0000000000000000000000000000000000000000";
+const harness = process.env.HARNESS ?? "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
 const recipient = "0x000000000000000000000000000000000000bEEF";
 const relayer = "0x000000000000000000000000000000000000dEa0";
 const fee = 3n;
