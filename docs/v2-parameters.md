@@ -1,6 +1,6 @@
 # stark-innocence-verifier v2 parameters (draft)
 
-Status: design draft. No v2 prover or verifier exists yet. Nothing in this file is a measurement of v2.
+Status: the SDK prover and verifier for SIV2-A exist in `protocol/sdk` (see "SDK implementation" below). The Solidity verifier is still v1, so every v2 gas figure here is still MODEL.
 
 Labels used below:
 
@@ -28,8 +28,8 @@ v2 removes the prototype limits listed in the README:
 | S-box | x^7 | x^7 |
 | Full rounds R_F | 8 | 8 (4 + 4) |
 | Partial rounds R_P | 8 | 22 |
-| Linear layers | Cauchy MDS | Poseidon2 external M_E = circ(2 M4, M4, M4), internal M_I = diag(mu) + J |
-| Round constants | Keccak derived | published Poseidon2 reference constants for Goldilocks t = 12, checked by known-answer vectors |
+| Linear layers | Cauchy MDS | Poseidon2 external M_E = circ(2 M4, M4, M4) with M4 = [[2,3,1,1],[1,2,3,1],[1,1,2,3],[3,1,1,2]], internal M_I = diag(mu) + J with mu = (-2, 1, 2, 1/2, 3, 4, -1/2, -3, -4, 1/4, -1/4, 1/8) |
+| Round constants | Keccak derived | Plonky3 reference constants for Goldilocks t = 12 (p3-goldilocks 0.8.0, Grain LFSR), checked by the reference known-answer vector |
 | Sponge | 1 lane digest | rate 8, capacity 4, digest = first 4 rate lanes |
 | Digest | 1 element, 64 bits | 4 elements, 256 bits |
 
@@ -141,11 +141,20 @@ Keccak-256 sponge as in v1, with a one-byte op tag on every operation so no abso
 
 An extension challenge takes two 128-bit halves of the squeezed word, each reduced mod p (bias about 2^-64 per coordinate, PAPER).
 
+Exact encodings used by the SDK:
+
+- init: `state = keccak("stark-innocence-verifier.v2" || u8 parameter set id || u16 N || u8 blowup || u8 queries || u8 grinding bits || u8 fold arity || u8 final degree || u8 cap height || u16 trace width || u16 preprocessed width || u16 constraint count || u64 non-residue || preprocessed tree root)`. The preprocessed tree root is the root above the 16-node preprocessed cap.
+- absorb: `state = keccak(state || op tag || payload)`. Squeeze: `state = keccak(state || op tag || label)`, the challenge is read from the new state. Labels: alpha 0x01, z 0x02, gamma 0x03, beta_f 0x10 + f.
+- z: squeezed again (same label) if it lies in the base field; a second base-field value rejects (probability about 2^-128).
+- query q: `state = keccak(state || 0x81 || u8 q)`, index = first 8 bytes mod 2048 (a pair leaf). A repeated index is squeezed again with the same label, so the 32 indices are distinct.
+- grinding: `keccak(state || 0x82 || u64 nonce)` must start with 20 zero bits; it does not change the state. The nonce is then absorbed with 0x15.
+- Absorb order: batch, statements, trace cap (tree id 0), alpha, quotient cap (tree id 1), z, out-of-domain values (trace at z, trace at g z, preprocessed at z, chunks at z), gamma, then for each fold f: beta_f and, for f < 5, the cap of FRI layer f + 1 (tree id 2 + f), then the final polynomial, grinding, nonce, query indices.
+
 ## Proof format
 
 Magic `SIV2` (0x53 0x49 0x56 0x32), one byte parameter set id (0x01 = SIV2-A), one byte batch. The v2 verifier returns false for `SIV1` and for any unknown parameter set id. The SDK drops the v1 encoder and decoder from the default export; v1 fixtures are kept only as rejection vectors.
 
-Layout after the 6-byte header: trace cap, composition cap, 5 FRI layer caps (16 x 32 bytes each), out-of-domain values (2 x 37 x batch + 26 + 3 extension elements of 16 bytes), final polynomial (8 x 16 bytes), grinding nonce (8 bytes), then 32 queries. Query indices are not sent; they are derived from the transcript.
+Layout after the 6-byte header: trace cap, composition cap, 5 FRI layer caps (16 x 32 bytes each), out-of-domain values (2 x 37 x batch + 26 + 3 extension elements of 16 bytes), final polynomial (8 x 16 bytes), grinding nonce (8 bytes), then 32 queries. Query indices are not sent; they are derived from the transcript. Per query: trace pair leaf (2 x 37 x batch elements: all columns at x, then all columns at -x) and its 7-node path, preprocessed pair leaf (2 x 26) and path, quotient pair leaf (2 x 3 extension elements) and path, then for each of the 5 FRI layers a pair leaf of 2 extension elements and its path (6, 5, 4, 3, 2 nodes). Every element is 8 bytes big endian and must be below p; an extension element is c0 then c1.
 
 ## Security bounds (PAPER, per prover attempt, batch 4)
 
@@ -197,6 +206,23 @@ Other profiles:
 
 - SIV2-P (cubic extension, 64 queries): about 102 proven bits, MODEL 18,981,171 single transaction gas, over the cap. Not used.
 - Tree depth 16 projection (N = 2048, same columns): MODEL 112,382 bytes, 9,346,578 single, 12,675,329 sweep (conservative). Fits, but depth stays 4 in v2.
+
+## SDK implementation (MEASURED)
+
+`protocol/sdk` implements SIV2-A as specified above (`npm test`, `npm run fixtures:check`). Measured locally with node 22.23.2, pure TypeScript BigInt arithmetic, the pure TypeScript Keccak-256 fallback (this node build has no native keccak-256), one run per row from `npm run fixtures`:
+
+| Proof | Bytes | Prove time | of which grinding |
+| --- | --- | --- | --- |
+| single | 87,806 | 2.5 s | 2.0 s |
+| batch 2 | 107,934 | 2.8 s | 2.1 s |
+| batch 3 | 128,062 | 3.3 s | 2.2 s |
+
+The byte counts equal the estimator (`v2ProofBytes`) for batch 1 to 3. Prove times vary with the grinding nonce (expected 2^20 Keccak calls). SDK verification takes tens of milliseconds. Deterministic fixtures: `protocol/contracts/test/fixtures/stark_v2_proofs.json`.
+
+Implementation notes:
+
+- The composition is evaluated on the full 4096-point coset and interpolated; the prover checks that its degree is below 3N and that the last FRI layer has degree below 8.
+- S-box registers of lanes 1 to 11 in partial rounds, and every column on the padding rows, are not constrained by the AIR, but they are committed and bound to degree below N by the DEEP quotient. The SDK tests reject proofs whose committed trace column is not low degree (random values, the honest column plus a Z_H multiple that agrees on all 512 rows, and a single changed LDE point) while every algebraic check is kept consistent.
 
 ## Out of scope for v2
 

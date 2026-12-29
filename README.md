@@ -23,6 +23,10 @@ The AIR proves knowledge of `(nullifier, secret, value, state path, association 
 
 `verifyBatch` checks one batched proof for up to 4 statements that share the trace commitment, composition commitment and FRI queries.
 
+## Format status
+
+The TypeScript SDK in `protocol/sdk` implements proof format v2 (`SIV2`, parameter set SIV2-A, see `docs/v2-parameters.md`): Poseidon2 width 12 with 4-element digests, challenges in the Goldilocks quadratic extension, DEEP-ALI so that every committed column is bound to low degree, and a 20-bit grinding nonce. The SDK rejects v1 (`SIV1`) proofs. The Solidity verifier and the parameter and gas tables below still describe v1 until the v2 Solidity verifier lands; v2 SDK fixtures are in `protocol/contracts/test/fixtures/stark_v2_proofs.json`.
+
 ## Parameters
 
 | Parameter | Value |
@@ -72,7 +76,7 @@ cd protocol/contracts && forge test
 cd protocol && ./scripts/forge-seeded.sh
 
 # 3. TypeScript prover and verifier
-cd protocol/sdk && npx tsx --test test/stark.test.ts
+cd protocol/sdk && npm test && npm run fixtures:check
 
 # 4. static analysis
 cd protocol/contracts && slither . --fail-high

@@ -5,7 +5,8 @@ Compact Goldilocks FRI/STARK verifier for the 5-field innocence statement [state
 ## Commands
 
 - cd protocol/contracts && forge test
-- cd protocol/sdk && tsx --test test/stark.test.ts
+- cd protocol/sdk && npm test (SDK, proof format v2)
+- cd protocol/sdk && npm run fixtures:check
 - cd protocol/contracts && slither . --fail-high
 
 ## Interface

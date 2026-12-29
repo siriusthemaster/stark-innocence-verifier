@@ -1,0 +1,10 @@
+{
+  "name": "stark-innocence-verifier-sdk",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-transform-types --test test/*.test.ts",
+    "fixtures": "node --experimental-transform-types generate-fixtures.ts",
+    "fixtures:check": "node --experimental-transform-types generate-fixtures.ts --check"
+  }
+}

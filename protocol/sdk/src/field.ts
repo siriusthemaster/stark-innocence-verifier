@@ -1,5 +1,5 @@
-// Goldilocks field p = 2^64 - 2^32 + 1 and Keccak-256 helpers.
-import { createHash } from "node:crypto";
+// Goldilocks field p = 2^64 - 2^32 + 1 and byte helpers.
+import { keccak256 as keccakImpl } from "./keccak.ts";
 
 export const P = (1n << 64n) - (1n << 32n) + 1n;
 export const EPSILON = (1n << 32n) - 1n; // 2^64 = 2^32 - 1 (mod p)
@@ -48,7 +48,7 @@ export function rootOfUnity(n: number): bigint {
 }
 
 export function keccak256(data: Uint8Array): Uint8Array {
-  return new Uint8Array(createHash("keccak-256").update(data).digest());
+  return keccakImpl(data);
 }
 
 export function u64be(x: bigint): Uint8Array {
@@ -59,6 +59,10 @@ export function u64be(x: bigint): Uint8Array {
     v >>= 8n;
   }
   return out;
+}
+
+export function u16be(x: number): Uint8Array {
+  return Uint8Array.of((x >> 8) & 0xff, x & 0xff);
 }
 
 export function u256be(x: bigint): Uint8Array {

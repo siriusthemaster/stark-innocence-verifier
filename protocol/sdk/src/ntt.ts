@@ -69,3 +69,15 @@ export function evalPoly(coeffs: bigint[], x: bigint): bigint {
   for (let i = coeffs.length - 1; i >= 0; i--) r = (r * x + coeffs[i]) % P;
   return r;
 }
+
+/** Coset evaluations f(shift * omega^j), j < n, omega of order n -> coefficients of f (degree < n). */
+export function cosetInterpolate(evals: bigint[], shift: bigint): bigint[] {
+  const c = interpolate(evals);
+  const sInv = inv(shift);
+  let s = 1n;
+  for (let i = 0; i < c.length; i++) {
+    c[i] = mul(c[i], s);
+    s = mul(s, sInv);
+  }
+  return c;
+}

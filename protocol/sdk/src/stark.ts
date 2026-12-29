@@ -1,24 +1,67 @@
-// FRI/STARK prover and verifier: Keccak-256 Merkle commitments, Fiat-Shamir transcript binding the
-// 5-field public statement, FRI folding down to a constant, query decommitments. Supports batches.
+// STARK prover and verifier for proof format v2, parameter set SIV2-A (docs/v2-parameters.md).
+//
+// DEEP-ALI over Goldilocks with challenges in F_p[u] / (u^2 - 7):
+//   1. commit the trace LDE (blowup 8, coset 7 <omega>, 4096 points) as pair leaves (x, -x)
+//   2. alpha batches the 94 constraints per statement into a composition polynomial of degree < 3N,
+//      committed as 3 extension-valued chunks of degree < N
+//   3. z (outside the base field): trace values at z and g z, preprocessed and chunk values at z;
+//      the verifier checks the AIR once at z
+//   4. gamma batches every trace, preprocessed and chunk column into one DEEP quotient, which FRI
+//      (arity 2, 6 folds, final polynomial of degree < 8) proves low degree. Every committed column is
+//      therefore bound to a polynomial of degree < N, not only the composition.
+//   5. a 20-bit grinding nonce precedes the 32 query indices.
+// Keccak-256 Merkle trees with caps of 16 nodes; every transcript operation carries a one-byte op tag.
+import { P, add, sub, mul, inv, pow, keccak256, u64be, u16be, u256be, concat, bytesToBig, rootOfUnity } from "./field.ts";
 import {
-  P, add, sub, mul, inv, pow, div, keccak256, u64be, u256be, concat, bytesToBig, rootOfUnity,
-} from "./field.ts";
-import { interpolate, evaluateCoset, evalPoly } from "./ntt.ts";
+  type Ext, EZERO, EONE, eadd, esub, emul, escale, epow, einv, eeq, isBase, extBytes, batchInv, batchEInv, W,
+} from "./ext.ts";
+import { interpolate, evaluateCoset, cosetInterpolate } from "./ntt.ts";
 import {
-  TRACE_LEN as N, BLOWUP, LDE_LEN as D, COSET_SHIFT, NUM_QUERIES, WIDTH, MAX_BATCH,
-  COL, selectors, buildTrace, statementArray, type Statement, type Witness,
+  TRACE_LEN as N, WIDTH, PRE_WIDTH, NUM_CONSTRAINTS, NUM_TRANSITION, BOUNDARY_ROWS, type Alg, BASE_ALG,
+  type Statement, type Witness, type PublicLimbs, statementArray, publicLimbs, buildTrace, preprocessedRows,
+  constraintNumerators,
 } from "./air.ts";
 
-export const PROTOCOL_TAG = "stark-innocence-verifier.fri.v1";
-export const PRE_COLS = 13;
-export const FRI_FOLDS = 9; // 2048 -> 4, degree bound 512 -> 1
-export const FINAL_LEN = D >> FRI_FOLDS; // 8
-const LOG_D = 11;
+// ---------------------------------------------------------------- parameters (SIV2-A)
+export const PROTOCOL_TAG = "stark-innocence-verifier.v2";
+export const PARAM_ID = 0x01;
+export const BLOWUP = 8;
+export const D = N * BLOWUP; // 4096
+export const HALF = D / 2; // pair leaves per tree over the LDE domain
+export const COSET_SHIFT = 7n;
+export const NUM_QUERIES = 32;
+export const GRINDING_BITS = 20;
+export const FOLD_ARITY = 2;
+export const FRI_FOLDS = 6; // degree bound 512 -> 8
+export const FRI_LAYERS = FRI_FOLDS - 1; // committed layers after the DEEP quotient
+export const FINAL_DEGREE = 8;
+export const CAP_HEIGHT = 4;
+export const CAP_SIZE = 1 << CAP_HEIGHT;
+export const CHUNKS = 3;
+export const MAX_BATCH = 3;
+const LOG_HALF = Math.log2(HALF); // 11
 
-// ---------------------------------------------------------------- Merkle
+export const MAGIC_V2 = Uint8Array.of(0x53, 0x49, 0x56, 0x32); // "SIV2"
+export const MAGIC_V1 = Uint8Array.of(0x53, 0x49, 0x56, 0x31); // "SIV1", rejected
+
+export const OP = {
+  BATCH: 0x10, STATEMENT: 0x11, CAP: 0x12, EXT_VALUES: 0x13, FINAL_POLY: 0x14, NONCE: 0x15,
+  SQUEEZE_EXT: 0x80, SQUEEZE_INDEX: 0x81, GRIND: 0x82,
+} as const;
+export const LABEL = { ALPHA: 0x01, Z: 0x02, GAMMA: 0x03, BETA: 0x10 } as const;
+export const TREE = { TRACE: 0, QUOTIENT: 1, FRI: 2 } as const;
+
+const G = rootOfUnity(N); // trace domain generator
+const OMEGA_D = rootOfUnity(D);
+
+/** Number of out-of-domain extension values: trace at z and g z, preprocessed at z, chunks at z. */
+export function oodCount(batch: number): number {
+  return 2 * WIDTH * batch + PRE_WIDTH + CHUNKS;
+}
+
+// ---------------------------------------------------------------- Merkle trees with caps
 const LEAF = Uint8Array.of(0x00);
 const NODE = Uint8Array.of(0x01);
-const PRE_DOMAIN = keccak256(new TextEncoder().encode("stark-innocence-verifier.preprocessed.v1"));
 
 export function hashLeaf(vals: bigint[]): Uint8Array {
   return keccak256(concat([LEAF, ...vals.map(u64be)]));
@@ -26,11 +69,18 @@ export function hashLeaf(vals: bigint[]): Uint8Array {
 export function hashNode(l: Uint8Array, r: Uint8Array): Uint8Array {
   return keccak256(concat([NODE, l, r]));
 }
+function bytesEq(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 export class MerkleTree {
   readonly leaves: number;
-  readonly nodes: Uint8Array[]; // heap: index 1 root, leaves at [leaves, 2*leaves)
+  readonly nodes: Uint8Array[]; // heap: index 1 root, cap at [CAP_SIZE, 2 CAP_SIZE), leaves at [leaves, 2 leaves)
   constructor(rows: bigint[][]) {
     const n = rows.length;
+    if (n < CAP_SIZE || (n & (n - 1)) !== 0) throw new Error("leaf count must be a power of two >= cap");
     this.leaves = n;
     this.nodes = new Array(2 * n);
     for (let i = 0; i < n; i++) this.nodes[n + i] = hashLeaf(rows[i]);
@@ -39,494 +89,780 @@ export class MerkleTree {
   get root(): Uint8Array {
     return this.nodes[1];
   }
+  get cap(): Uint8Array[] {
+    return this.nodes.slice(CAP_SIZE, 2 * CAP_SIZE);
+  }
   path(index: number): Uint8Array[] {
     const out: Uint8Array[] = [];
     let i = this.leaves + index;
-    while (i > 1) {
+    while (i >= 2 * CAP_SIZE) {
       out.push(this.nodes[i ^ 1]);
       i >>= 1;
     }
     return out;
   }
 }
-export function verifyPath(root: Uint8Array, index: number, leaf: Uint8Array, path: Uint8Array[]): boolean {
+
+/** Checks a path of length depth - CAP_HEIGHT from a leaf up to its cap node. */
+export function verifyCapPath(cap: Uint8Array[], index: number, leaf: Uint8Array, path: Uint8Array[], depth: number): boolean {
+  if (cap.length !== CAP_SIZE || path.length !== depth - CAP_HEIGHT) return false;
+  if (index < 0 || index >= 1 << depth) return false;
   let node = leaf;
   let i = index;
   for (const sib of path) {
     node = (i & 1) === 0 ? hashNode(node, sib) : hashNode(sib, node);
     i >>= 1;
   }
-  return i === 0 && Buffer.from(node).equals(Buffer.from(root));
+  return i < CAP_SIZE && bytesEq(node, cap[i]);
+}
+
+/** Root above a cap (the cap is the level CAP_HEIGHT below the root). */
+export function capRoot(cap: Uint8Array[]): Uint8Array {
+  let level = cap.slice();
+  while (level.length > 1) {
+    const next: Uint8Array[] = [];
+    for (let i = 0; i < level.length; i += 2) next.push(hashNode(level[i], level[i + 1]));
+    level = next;
+  }
+  return level[0];
 }
 
 // ---------------------------------------------------------------- transcript
+function u8(x: number): Uint8Array {
+  return Uint8Array.of(x & 0xff);
+}
+
+/** Parameter set encoding absorbed by the transcript init. */
+export function parameterBytes(): Uint8Array {
+  return concat([
+    u8(PARAM_ID), u16be(N), u8(BLOWUP), u8(NUM_QUERIES), u8(GRINDING_BITS), u8(FOLD_ARITY), u8(FINAL_DEGREE),
+    u8(CAP_HEIGHT), u16be(WIDTH), u16be(PRE_WIDTH), u16be(NUM_CONSTRAINTS), u64be(W),
+  ]);
+}
+
 export class Transcript {
   state: Uint8Array;
-  constructor() {
-    this.state = keccak256(new TextEncoder().encode(PROTOCOL_TAG));
+  constructor(preprocessedRoot: Uint8Array) {
+    this.state = keccak256(concat([new TextEncoder().encode(PROTOCOL_TAG), parameterBytes(), preprocessedRoot]));
   }
-  absorb(data: Uint8Array): void {
-    this.state = keccak256(concat([this.state, data]));
+  absorb(op: number, payload: Uint8Array): void {
+    this.state = keccak256(concat([this.state, u8(op), payload]));
   }
-  absorbField(x: bigint): void {
-    this.absorb(u64be(x));
+  absorbBatch(batch: number): void {
+    this.absorb(OP.BATCH, u8(batch));
   }
-  absorbStatement(batchIndex: number, s: Statement): void {
-    this.absorb(Uint8Array.of(batchIndex));
-    for (const v of statementArray(s)) this.absorb(u256be(v));
+  absorbStatement(index: number, s: Statement): void {
+    this.absorb(OP.STATEMENT, concat([u8(index), ...statementArray(s).map(u256be)]));
   }
-  /** Squeeze a field element; updates state. */
-  challenge(): bigint {
-    this.state = keccak256(concat([this.state, Uint8Array.of(0x01)]));
-    return bytesToBig(this.state) % P;
+  absorbCap(tree: number, cap: Uint8Array[]): void {
+    this.absorb(OP.CAP, concat([u8(tree), ...cap]));
   }
-  index(modulus: number): number {
-    this.state = keccak256(concat([this.state, Uint8Array.of(0x02)]));
-    return Number(bytesToBig(this.state.subarray(0, 8)) % BigInt(modulus));
+  absorbExtValues(vals: Ext[]): void {
+    this.absorb(OP.EXT_VALUES, concat([u16be(vals.length), ...vals.map(extBytes)]));
+  }
+  absorbFinalPoly(coeffs: Ext[]): void {
+    this.absorb(OP.FINAL_POLY, concat(coeffs.map(extBytes)));
+  }
+  absorbNonce(nonce: bigint): void {
+    this.absorb(OP.NONCE, u64be(nonce));
+  }
+  /** Extension challenge: the two 128-bit halves of the squeezed word, each reduced mod p. */
+  squeezeExt(label: number): Ext {
+    this.state = keccak256(concat([this.state, u8(OP.SQUEEZE_EXT), u8(label)]));
+    return [bytesToBig(this.state.subarray(0, 16)) % P, bytesToBig(this.state.subarray(16, 32)) % P];
+  }
+  /** Query index in [0, HALF): low 11 bits of the first 8 bytes. */
+  squeezeIndex(query: number): number {
+    this.state = keccak256(concat([this.state, u8(OP.SQUEEZE_INDEX), u8(query)]));
+    return Number(bytesToBig(this.state.subarray(0, 8)) % BigInt(HALF));
+  }
+  /** Grinding hash for a candidate nonce. Does not change the state. */
+  grindHash(nonce: bigint): Uint8Array {
+    return keccak256(concat([this.state, u8(OP.GRIND), u64be(nonce)]));
   }
 }
 
-// ---------------------------------------------------------------- preprocessed
-let PRE_CACHE: { lde: bigint[][]; tree: MerkleTree } | null = null;
-export function preprocessed(): { lde: bigint[][]; tree: MerkleTree } {
+export function leadingZeroBits(h: Uint8Array): number {
+  let n = 0;
+  for (const byte of h) {
+    if (byte === 0) {
+      n += 8;
+      continue;
+    }
+    return n + Math.clz32(byte) - 24;
+  }
+  return n;
+}
+
+/** z outside the base field: squeezed at most twice. */
+function squeezeZ(t: Transcript): Ext | null {
+  let z = t.squeezeExt(LABEL.Z);
+  if (isBase(z)) z = t.squeezeExt(LABEL.Z);
+  return isBase(z) ? null : z;
+}
+
+/** 32 distinct query indices; a repeated index is squeezed again (deterministic). */
+function squeezeQueries(t: Transcript): number[] | null {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  let tries = 0;
+  for (let q = 0; q < NUM_QUERIES; q++) {
+    let idx = t.squeezeIndex(q);
+    while (seen.has(idx)) {
+      if (++tries > 8 * NUM_QUERIES) return null;
+      idx = t.squeezeIndex(q);
+    }
+    seen.add(idx);
+    out.push(idx);
+  }
+  return out;
+}
+
+function powers(x: Ext, n: number): Ext[] {
+  const out: Ext[] = [];
+  let p: Ext = EONE;
+  for (let i = 0; i < n; i++) {
+    out.push(p);
+    p = emul(p, x);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- domain and preprocessed data
+let XS: bigint[] | null = null;
+/** LDE points x_j = 7 omega^j, j < D. x_{j + HALF} = -x_j. */
+export function ldePoints(): bigint[] {
+  if (XS) return XS;
+  const xs = new Array<bigint>(D);
+  let x = COSET_SHIFT;
+  for (let j = 0; j < D; j++) {
+    xs[j] = x;
+    x = mul(x, OMEGA_D);
+  }
+  XS = xs;
+  return xs;
+}
+
+interface Preprocessed {
+  coeffs: bigint[][];
+  lde: bigint[][];
+  tree: MerkleTree;
+}
+let PRE_CACHE: Preprocessed | null = null;
+export function preprocessed(): Preprocessed {
   if (PRE_CACHE) return PRE_CACHE;
-  const s = selectors();
-  const cols = [s.full, s.partial, s.cst, s.bitc, s.l01, s.l12, s.l2s, s.lss, s.lsa, s.laa, s.boolean, s.rc0, s.rc1, s.rc2].slice(0, PRE_COLS);
-  // order: full, partial, cst, bitc, l01, l12, l2s, lss, lsa, laa, boolean, rc0, rc1  -- rc2 appended below
-  const all = [s.full, s.partial, s.cst, s.bitc, s.l01, s.l12, s.l2s, s.lss, s.lsa, s.laa, s.boolean, s.rc0, s.rc1, s.rc2];
-  void cols;
-  const ldeCols = all.map((c) => evaluateCoset(interpolate(c), BLOWUP, COSET_SHIFT));
-  const rows = Array.from({ length: D }, (_, i) => ldeCols.map((c) => c[i]));
-  // domain separate preprocessed leaves
-  const tree = new MerkleTree(rows.map((r) => r));
-  PRE_CACHE = { lde: rows, tree };
+  const rows = preprocessedRows();
+  const coeffs: bigint[][] = [];
+  const lde: bigint[][] = [];
+  for (let c = 0; c < PRE_WIDTH; c++) {
+    const k = interpolate(rows.map((r) => r[c]));
+    coeffs.push(k);
+    lde.push(evaluateCoset(k, BLOWUP, COSET_SHIFT));
+  }
+  const tree = new MerkleTree(pairLeaves(lde, 1));
+  PRE_CACHE = { coeffs, lde, tree };
   return PRE_CACHE;
 }
-void PRE_DOMAIN;
 
-export const PRE = {
-  FULL: 0, PARTIAL: 1, CST: 2, BITC: 3, L01: 4, L12: 5, L2S: 6, LSS: 7, LSA: 8, LAA: 9, BOOL: 10, RC0: 11, RC1: 12, RC2: 13,
-} as const;
-export const PRE_WIDTH = 14;
+/** Root of the preprocessed tree. Verifier constant, absorbed by the transcript init. */
+export function preprocessedRoot(): Uint8Array {
+  return preprocessed().tree.root;
+}
 
-// ---------------------------------------------------------------- constraints
-export const NUM_CONSTRAINTS = 54;
-
-/**
- * Evaluates all constraint quotients at a coset point and returns their random linear combination.
- * cur/nxt: trace columns of one statement at x and omega*x. pre: preprocessed columns at x.
- */
-export function compositionAt(
-  cur: bigint[], nxt: bigint[], pre: bigint[], stmt: Statement, x: bigint, alphas: bigint[], alphaOffset: number,
-): bigint {
-  const terms: bigint[] = [];
-  const zh = sub(pow(x, BigInt(N)), 1n);
-  const zhInv = inv(zh);
-  const omega = rootOfUnity(N);
-  const trans = (v: bigint) => mul(v, zhInv);
-  const point = (v: bigint, row: number) => mul(v, inv(sub(x, pow(omega, BigInt(row)))));
-
-  const full = pre[PRE.FULL], partial = pre[PRE.PARTIAL];
-  const sboxSel = [add(full, partial), full, full];
-  for (let j = 0; j < 3; j++) {
-    const a = add(cur[j], pre[PRE.RC0 + j]);
-    const p2 = cur[COL.P2_0 + 4 * j], p4 = cur[COL.P4_0 + 4 * j], p6 = cur[COL.P6_0 + 4 * j], p7 = cur[COL.P7_0 + 4 * j];
-    const sel = sboxSel[j];
-    terms.push(trans(mul(sel, sub(p2, mul(a, a)))));
-    terms.push(trans(mul(sel, sub(p4, mul(p2, p2)))));
-    terms.push(trans(mul(sel, sub(p6, mul(p4, p2)))));
-    terms.push(trans(mul(sel, sub(p7, mul(p6, a)))));
+/** Pair leaves over the LDE: leaf i = [columns at x_i, columns at x_{i + HALF}], each value `width` limbs. */
+function pairLeaves(cols: bigint[][], _width: number): bigint[][] {
+  const out: bigint[][] = new Array(HALF);
+  for (let i = 0; i < HALF; i++) {
+    const row: bigint[] = [];
+    for (const c of cols) row.push(c[i]);
+    for (const c of cols) row.push(c[i + HALF]);
+    out[i] = row;
   }
-  const MDS = MDS_REF;
-  for (let k = 0; k < 3; k++) {
-    const eFull = add(add(mul(MDS[k][0], cur[COL.P7_0]), mul(MDS[k][1], cur[COL.P7_1])), mul(MDS[k][2], cur[COL.P7_2]));
-    terms.push(trans(mul(full, sub(nxt[k], eFull))));
-    const ePart = add(add(mul(MDS[k][0], cur[COL.P7_0]), mul(MDS[k][1], add(cur[1], pre[PRE.RC1]))), mul(MDS[k][2], add(cur[2], pre[PRE.RC2])));
-    terms.push(trans(mul(partial, sub(nxt[k], ePart))));
-  }
-  for (const c of [COL.NUL, COL.VAL, COL.COM, COL.CTX]) terms.push(trans(mul(pre[PRE.CST], sub(nxt[c], cur[c]))));
-  terms.push(trans(mul(pre[PRE.BITC], sub(nxt[COL.BIT], cur[COL.BIT]))));
-  terms.push(trans(mul(pre[PRE.BITC], sub(nxt[COL.SIB], cur[COL.SIB]))));
-  terms.push(trans(mul(pre[PRE.BOOL], mul(cur[COL.BIT], sub(cur[COL.BIT], 1n)))));
-  // links
-  terms.push(trans(mul(pre[PRE.L01], nxt[0])));
-  terms.push(trans(mul(pre[PRE.L01], sub(nxt[1], cur[1]))));
-  terms.push(trans(mul(pre[PRE.L01], sub(nxt[2], cur[COL.VAL]))));
-  terms.push(trans(mul(pre[PRE.L12], nxt[0])));
-  terms.push(trans(mul(pre[PRE.L12], sub(nxt[1], cur[COL.NUL]))));
-  terms.push(trans(mul(pre[PRE.L12], nxt[2])));
-  const mux = (sel: bigint, src: bigint) => {
-    const b = nxt[COL.BIT], sb = nxt[COL.SIB];
-    terms.push(trans(mul(sel, nxt[0])));
-    terms.push(trans(mul(sel, sub(nxt[1], add(mul(b, sb), mul(sub(1n, b), src))))));
-    terms.push(trans(mul(sel, sub(nxt[2], add(mul(b, src), mul(sub(1n, b), sb))))));
-  };
-  mux(pre[PRE.L2S], cur[COL.COM]);
-  mux(pre[PRE.LSA], cur[COL.COM]);
-  mux(pre[PRE.LSS], cur[1]);
-  mux(pre[PRE.LAA], cur[1]);
-  // boundaries
-  terms.push(point(cur[0], 0));
-  terms.push(point(sub(cur[1], cur[COL.NUL]), 0));
-  terms.push(point(sub(cur[COL.VAL], stmt.withdrawnValue % P), 0));
-  terms.push(point(sub(cur[COL.CTX], stmt.contextHash % P), 0));
-  terms.push(point(sub(cur[COL.COM], cur[1]), 33));
-  terms.push(point(cur[0], 34));
-  terms.push(point(sub(cur[1], cur[COL.NUL]), 34));
-  terms.push(point(cur[2], 34));
-  terms.push(point(sub(cur[1], stmt.nullifierHash % P), 50));
-  terms.push(point(sub(cur[1], stmt.stateRoot % P), 118));
-  terms.push(point(sub(cur[1], stmt.aspRoot % P), 186));
+  return out;
+}
 
-  if (terms.length !== NUM_CONSTRAINTS) throw new Error("constraint count " + terms.length);
-  let acc = 0n;
-  for (let i = 0; i < terms.length; i++) acc = add(acc, mul(alphas[alphaOffset + i], terms[i]));
+// ---------------------------------------------------------------- shared algebra
+export const EXT_ALG: Alg<Ext> = {
+  add: eadd, sub: esub, mul: emul, scale: escale, zero: EZERO, c: (k) => [k % P, 0n],
+};
+
+function hornerBase(coeffs: bigint[], z: Ext): Ext {
+  let acc: Ext = EZERO;
+  for (let i = coeffs.length - 1; i >= 0; i--) {
+    acc = emul(acc, z);
+    acc = [add(acc[0], coeffs[i]), acc[1]];
+  }
+  return acc;
+}
+/** Polynomial with extension coefficients given as two base coordinate vectors. */
+function hornerExt(c0: bigint[], c1: bigint[], z: Ext): Ext {
+  const a = hornerBase(c0, z);
+  const b = hornerBase(c1, z);
+  return eadd(a, emul([0n, 1n], b));
+}
+function evalExtPoly(coeffs: Ext[], x: Ext): Ext {
+  let acc: Ext = EZERO;
+  for (let i = coeffs.length - 1; i >= 0; i--) acc = eadd(emul(acc, x), coeffs[i]);
   return acc;
 }
 
-import { MDS as MDS_REF } from "./air.ts";
-
-// ---------------------------------------------------------------- FRI
-function friFold(vals: bigint[], beta: bigint, shift: bigint, size: number): bigint[] {
-  const half = size >> 1;
-  const omega = rootOfUnity(size);
-  const out = new Array<bigint>(half);
-  const twoInv = inv(2n);
-  for (let i = 0; i < half; i++) {
-    const a = vals[i], b = vals[i + half];
-    const x = mul(shift, pow(omega, BigInt(i)));
-    const even = mul(add(a, b), twoInv);
-    const odd = mul(sub(a, b), inv(mul(2n, x)));
-    out[i] = add(even, mul(beta, odd));
-  }
-  return out;
+interface Ood {
+  traceZ: Ext[]; // WIDTH * batch
+  traceGZ: Ext[];
+  preZ: Ext[]; // PRE_WIDTH
+  quotZ: Ext[]; // CHUNKS
+}
+function splitOod(vals: Ext[], batch: number): Ood {
+  const w = WIDTH * batch;
+  return {
+    traceZ: vals.slice(0, w),
+    traceGZ: vals.slice(w, 2 * w),
+    preZ: vals.slice(2 * w, 2 * w + PRE_WIDTH),
+    quotZ: vals.slice(2 * w + PRE_WIDTH, 2 * w + PRE_WIDTH + CHUNKS),
+  };
 }
 
+/** AIR check at z: sum alpha^i C_i(z) / Z_i(z) == H_0(z) + z^N H_1(z) + z^{2N} H_2(z). */
+function aliHolds(z: Ext, ood: Ood, pubs: PublicLimbs[], alphaPows: Ext[]): boolean {
+  const zN = epow(z, BigInt(N));
+  const invZh = einv(esub(zN, EONE));
+  const invB = BOUNDARY_ROWS.map((row) => einv(esub(z, [pow(G, BigInt(row)), 0n])));
+  let accT: Ext = EZERO;
+  const accB: Ext[] = BOUNDARY_ROWS.map(() => EZERO);
+  for (let b = 0; b < pubs.length; b++) {
+    const cur = ood.traceZ.slice(b * WIDTH, (b + 1) * WIDTH);
+    const nxt = ood.traceGZ.slice(b * WIDTH, (b + 1) * WIDTH);
+    const nums = constraintNumerators(EXT_ALG, cur, nxt, ood.preZ, pubs[b]);
+    const o = b * NUM_CONSTRAINTS;
+    for (let i = 0; i < NUM_TRANSITION; i++) accT = eadd(accT, emul(alphaPows[o + i], nums[i]));
+    for (let r = 0; r < BOUNDARY_ROWS.length; r++) {
+      for (let c = 0; c < 4; c++) {
+        const i = NUM_TRANSITION + 4 * r + c;
+        accB[r] = eadd(accB[r], emul(alphaPows[o + i], nums[i]));
+      }
+    }
+  }
+  let lhs = emul(accT, invZh);
+  for (let r = 0; r < BOUNDARY_ROWS.length; r++) lhs = eadd(lhs, emul(accB[r], invB[r]));
+  const rhs = eadd(eadd(ood.quotZ[0], emul(zN, ood.quotZ[1])), emul(emul(zN, zN), ood.quotZ[2]));
+  return eeq(lhs, rhs);
+}
+
+/**
+ * DEEP quotient helper. gamma powers index the columns in out-of-domain order:
+ * trace at z (WIDTH * batch), trace at g z (WIDTH * batch), preprocessed (PRE_WIDTH), chunks (CHUNKS).
+ */
+interface Deep {
+  gp: Ext[];
+  sumZ: Ext; // sum of gamma^k v_k over the z group
+  sumGZ: Ext; // over the g z group
+  z: Ext;
+  gz: Ext;
+  w: number; // WIDTH * batch
+}
+function deepSetup(gamma: Ext, oodVals: Ext[], batch: number, z: Ext): Deep {
+  const w = WIDTH * batch;
+  const gp = powers(gamma, oodCount(batch));
+  let sumZ: Ext = EZERO;
+  let sumGZ: Ext = EZERO;
+  for (let k = 0; k < gp.length; k++) {
+    const t = emul(gp[k], oodVals[k]);
+    if (k >= w && k < 2 * w) sumGZ = eadd(sumGZ, t);
+    else sumZ = eadd(sumZ, t);
+  }
+  return { gp, sumZ, sumGZ, z, gz: escale(z, G), w };
+}
+/** Q(x) given column values at x, 1 / (x - z) and 1 / (x - g z). */
+function deepAt(d: Deep, trace: bigint[], pre: bigint[], quot: Ext[], invXZ: Ext, invXGZ: Ext): Ext {
+  let aZ: Ext = EZERO;
+  let aGZ: Ext = EZERO;
+  for (let c = 0; c < d.w; c++) {
+    aZ = eadd(aZ, escale(d.gp[c], trace[c]));
+    aGZ = eadd(aGZ, escale(d.gp[d.w + c], trace[c]));
+  }
+  for (let c = 0; c < PRE_WIDTH; c++) aZ = eadd(aZ, escale(d.gp[2 * d.w + c], pre[c]));
+  for (let k = 0; k < CHUNKS; k++) aZ = eadd(aZ, emul(d.gp[2 * d.w + PRE_WIDTH + k], quot[k]));
+  return eadd(emul(esub(aZ, d.sumZ), invXZ), emul(esub(aGZ, d.sumGZ), invXGZ));
+}
+
+/** One arity-2 fold: (a + b) / 2 + beta (a - b) / (2 x) for the pair (x, -x). */
+function foldPair(a: Ext, b: Ext, beta: Ext, inv2x: bigint): Ext {
+  const even = escale(eadd(a, b), INV2);
+  const odd = escale(esub(a, b), inv2x);
+  return eadd(even, emul(beta, odd));
+}
+const INV2 = inv(2n);
+
 // ---------------------------------------------------------------- proof structure
+export interface FriOpening {
+  vals: bigint[]; // [a.c0, a.c1, b.c0, b.c1]
+  path: Uint8Array[];
+}
 export interface QueryOpening {
-  index: number;
-  trace: bigint[];
+  trace: bigint[]; // 2 * WIDTH * batch
   tracePath: Uint8Array[];
-  traceNext: bigint[];
-  traceNextPath: Uint8Array[];
-  pre: bigint[];
+  pre: bigint[]; // 2 * PRE_WIDTH
   prePath: Uint8Array[];
-  comp: bigint;
-  compPath: Uint8Array[];
-  fri: { a: bigint; b: bigint; pathA: Uint8Array[]; pathB: Uint8Array[] }[];
+  quot: bigint[]; // 2 * CHUNKS * 2
+  quotPath: Uint8Array[];
+  fri: FriOpening[]; // FRI_LAYERS
 }
 export interface Proof {
   batch: number;
-  traceRoot: Uint8Array;
-  compRoot: Uint8Array;
-  friRoots: Uint8Array[];
-  finalLayer: bigint[];
+  traceCap: Uint8Array[];
+  quotCap: Uint8Array[];
+  friCaps: Uint8Array[][];
+  ood: Ext[];
+  finalPoly: Ext[];
+  nonce: bigint;
   queries: QueryOpening[];
 }
 
-function validateStatements(statements: Statement[]): void {
-  if (statements.length < 1 || statements.length > MAX_BATCH) throw new Error("batch size must be 1.." + MAX_BATCH);
-  for (const s of statements) {
-    const arr = statementArray(s);
-    for (const v of arr) if (v < 0n || v >= (1n << 256n)) throw new Error("statement field out of range");
-  }
+/** Test-only prover hooks used by the negative tests. Never set them when producing real proofs. */
+export interface ProverTestOptions {
+  /** Mutates the committed trace LDE columns; composition and out-of-domain values stay honest. */
+  tamperTraceLde?: (lde: bigint[][]) => void;
+  /** Emit a proof even when an internal consistency check fails (truncates the final polynomial). */
+  allowInvalid?: boolean;
+  /** Use a grinding nonce with at least this many but fewer than GRINDING_BITS leading zero bits. */
+  weakGrindingBits?: number;
 }
 
-function initTranscript(statements: Statement[], preRoot: Uint8Array): Transcript {
-  const t = new Transcript();
-  t.absorb(Uint8Array.of(statements.length));
-  statements.forEach((s, i) => t.absorbStatement(i, s));
-  t.absorb(preRoot);
-  return t;
+export interface ProveStats {
+  traceMs: number;
+  grindMs: number;
+  totalMs: number;
+  grindTries: number;
 }
-
-function alphasFor(t: Transcript, batch: number): bigint[] {
-  const alpha = t.challenge();
-  const out: bigint[] = [];
-  let p = 1n;
-  for (let i = 0; i < NUM_CONSTRAINTS * batch; i++) {
-    out.push(p);
-    p = mul(p, alpha);
-  }
-  return out;
-}
+export let lastProveStats: ProveStats | null = null;
 
 // ---------------------------------------------------------------- prover
-export function proveBatch(statements: Statement[], witnesses: Witness[]): Proof {
-  validateStatements(statements);
-  if (witnesses.length !== statements.length) throw new Error("witness count mismatch");
-  for (const s of statements) {
-    const arr = statementArray(s);
-    for (let i = 0; i < 4; i++) if (arr[i] >= P) throw new Error("statement field >= Goldilocks modulus");
-  }
+export function proveBatch(statements: Statement[], witnesses: Witness[], opts: ProverTestOptions = {}): Proof {
+  const t0 = performance.now();
   const batch = statements.length;
+  if (batch < 1 || batch > MAX_BATCH) throw new Error("batch size must be 1.." + MAX_BATCH);
+  if (witnesses.length !== batch) throw new Error("witness count mismatch");
+  const pubs = statements.map((s) => {
+    const p = publicLimbs(s);
+    if (!p) throw new Error("statement is not a valid v2 statement");
+    return p;
+  });
   const pre = preprocessed();
+  const xs = ldePoints();
 
-  // trace columns
+  // 1. trace LDE and commitment
   const traces = statements.map((s, i) => buildTrace(s, witnesses[i]));
+  const colCoeffs: bigint[][] = [];
   const colLde: bigint[][] = [];
   for (let b = 0; b < batch; b++) {
     for (let c = 0; c < WIDTH; c++) {
-      const col = traces[b].map((r) => r[c]);
-      colLde.push(evaluateCoset(interpolate(col), BLOWUP, COSET_SHIFT));
+      const k = interpolate(traces[b].map((r) => r[c]));
+      colCoeffs.push(k);
+      colLde.push(evaluateCoset(k, BLOWUP, COSET_SHIFT));
     }
   }
-  const traceRows = Array.from({ length: D }, (_, i) => colLde.map((c) => c[i]));
-  const traceTree = new MerkleTree(traceRows);
+  // committed copy; differs from colLde only under the test-only tamper hook, in which case the composition
+  // and the out-of-domain values still come from the honest polynomials (the strongest cheating strategy)
+  let commitLde = colLde;
+  if (opts.tamperTraceLde) {
+    commitLde = colLde.map((c) => c.slice());
+    opts.tamperTraceLde(commitLde);
+  }
+  const traceTree = new MerkleTree(pairLeaves(commitLde, 1));
+  const traceMs = performance.now() - t0;
 
-  const t = initTranscript(statements, pre.tree.root);
-  t.absorb(traceTree.root);
-  const alphas = alphasFor(t, batch);
+  const t = new Transcript(pre.tree.root);
+  t.absorbBatch(batch);
+  statements.forEach((s, i) => t.absorbStatement(i, s));
+  t.absorbCap(TREE.TRACE, traceTree.cap);
 
-  // composition on LDE
-  const comp = new Array<bigint>(D);
-  const omegaLde = rootOfUnity(D);
-  for (let i = 0; i < D; i++) {
-    const x = mul(COSET_SHIFT, pow(omegaLde, BigInt(i)));
-    const ni = (i + BLOWUP) % D;
-    let acc = 0n;
+  // 2. composition polynomial
+  const alphaPows = powers(t.squeezeExt(LABEL.ALPHA), NUM_CONSTRAINTS * batch);
+  const shiftN = pow(COSET_SHIFT, BigInt(N));
+  const wN = pow(OMEGA_D, BigInt(N)); // order BLOWUP
+  const zhInvBy = batchInv(Array.from({ length: BLOWUP }, (_, k) => sub(mul(shiftN, pow(wN, BigInt(k))), 1n)));
+  const bndInv = BOUNDARY_ROWS.map((row) => batchInv(xs.map((x) => sub(x, pow(G, BigInt(row))))));
+  const comp0 = new Array<bigint>(D);
+  const comp1 = new Array<bigint>(D);
+  const cur = new Array<bigint>(WIDTH);
+  const nxt = new Array<bigint>(WIDTH);
+  const preAt = new Array<bigint>(PRE_WIDTH);
+  for (let j = 0; j < D; j++) {
+    const nj = (j + BLOWUP) % D;
+    for (let c = 0; c < PRE_WIDTH; c++) preAt[c] = pre.lde[c][j];
+    let accT: Ext = EZERO;
+    const accB: Ext[] = BOUNDARY_ROWS.map(() => EZERO);
     for (let b = 0; b < batch; b++) {
-      const cur = colLde.slice(b * WIDTH, (b + 1) * WIDTH).map((c) => c[i]);
-      const nxt = colLde.slice(b * WIDTH, (b + 1) * WIDTH).map((c) => c[ni]);
-      acc = add(acc, compositionAt(cur, nxt, pre.lde[i], statements[b], x, alphas, b * NUM_CONSTRAINTS));
+      for (let c = 0; c < WIDTH; c++) {
+        cur[c] = colLde[b * WIDTH + c][j];
+        nxt[c] = colLde[b * WIDTH + c][nj];
+      }
+      const nums = constraintNumerators(BASE_ALG, cur, nxt, preAt, pubs[b]);
+      const o = b * NUM_CONSTRAINTS;
+      for (let i = 0; i < NUM_TRANSITION; i++) if (nums[i] !== 0n) accT = eadd(accT, escale(alphaPows[o + i], nums[i]));
+      for (let r = 0; r < BOUNDARY_ROWS.length; r++) {
+        for (let c = 0; c < 4; c++) {
+          const i = NUM_TRANSITION + 4 * r + c;
+          if (nums[i] !== 0n) accB[r] = eadd(accB[r], escale(alphaPows[o + i], nums[i]));
+        }
+      }
     }
-    comp[i] = acc;
+    let h = escale(accT, zhInvBy[j % BLOWUP]);
+    for (let r = 0; r < BOUNDARY_ROWS.length; r++) h = eadd(h, escale(accB[r], bndInv[r][j]));
+    comp0[j] = h[0];
+    comp1[j] = h[1];
   }
-  const compTree = new MerkleTree(comp.map((v) => [v]));
-  t.absorb(compTree.root);
+  const hc0 = cosetInterpolate(comp0, COSET_SHIFT);
+  const hc1 = cosetInterpolate(comp1, COSET_SHIFT);
+  for (let i = CHUNKS * N; i < D; i++) {
+    if ((hc0[i] !== 0n || hc1[i] !== 0n) && !opts.allowInvalid) throw new Error("composition degree too high");
+  }
+  const chunkC0: bigint[][] = [];
+  const chunkC1: bigint[][] = [];
+  const quotLde: bigint[][] = []; // [H0.c0, H0.c1, H1.c0, H1.c1, H2.c0, H2.c1]
+  for (let k = 0; k < CHUNKS; k++) {
+    chunkC0.push(hc0.slice(k * N, (k + 1) * N));
+    chunkC1.push(hc1.slice(k * N, (k + 1) * N));
+    quotLde.push(evaluateCoset(chunkC0[k], BLOWUP, COSET_SHIFT));
+    quotLde.push(evaluateCoset(chunkC1[k], BLOWUP, COSET_SHIFT));
+  }
+  const quotTree = new MerkleTree(pairLeaves(quotLde, 2));
+  t.absorbCap(TREE.QUOTIENT, quotTree.cap);
 
-  // FRI
-  const layers: bigint[][] = [comp];
-  const trees: MerkleTree[] = [compTree];
-  const betas: bigint[] = [];
-  let shift = COSET_SHIFT;
+  // 3. out-of-domain values from the committed (honest) polynomials
+  const z = squeezeZ(t);
+  if (!z) throw new Error("z in base field twice");
+  const gz = escale(z, G);
+  const ood: Ext[] = [
+    ...colCoeffs.map((k) => hornerBase(k, z)),
+    ...colCoeffs.map((k) => hornerBase(k, gz)),
+    ...pre.coeffs.map((k) => hornerBase(k, z)),
+    ...chunkC0.map((k, i) => hornerExt(k, chunkC1[i], z)),
+  ];
+  t.absorbExtValues(ood);
+  if (!aliHolds(z, splitOod(ood, batch), pubs, alphaPows) && !opts.allowInvalid) throw new Error("AIR check at z failed");
+
+  // 4. DEEP quotient over the LDE domain
+  const deep = deepSetup(t.squeezeExt(LABEL.GAMMA), ood, batch, z);
+  const invXZ = batchEInv(xs.map((x) => esub([x, 0n], z)));
+  const invXGZ = batchEInv(xs.map((x) => esub([x, 0n], gz)));
+  let layer: Ext[] = new Array(D);
+  const traceAt = new Array<bigint>(WIDTH * batch);
+  const quotAt: Ext[] = new Array(CHUNKS);
+  for (let j = 0; j < D; j++) {
+    for (let c = 0; c < WIDTH * batch; c++) traceAt[c] = commitLde[c][j];
+    for (let c = 0; c < PRE_WIDTH; c++) preAt[c] = pre.lde[c][j];
+    for (let k = 0; k < CHUNKS; k++) quotAt[k] = [quotLde[2 * k][j], quotLde[2 * k + 1][j]];
+    layer[j] = deepAt(deep, traceAt, preAt, quotAt, invXZ[j], invXGZ[j]);
+  }
+
+  // 5. FRI commit phase
+  const layers: Ext[][] = [layer];
+  const friTrees: MerkleTree[] = [];
+  const friCaps: Uint8Array[][] = [];
   let size = D;
-  const friRoots: Uint8Array[] = [];
+  let shift = COSET_SHIFT;
   for (let f = 0; f < FRI_FOLDS; f++) {
-    const beta = t.challenge();
-    betas.push(beta);
-    const next = friFold(layers[f], beta, shift, size);
-    layers.push(next);
+    const beta = t.squeezeExt(LABEL.BETA + f);
+    const half = size >> 1;
+    const w = rootOfUnity(size);
+    const inv2x = batchInv(Array.from({ length: half }, (_, i) => mul(2n, mul(shift, pow(w, BigInt(i))))));
+    const next: Ext[] = new Array(half);
+    for (let i = 0; i < half; i++) next[i] = foldPair(layer[i], layer[i + half], beta, inv2x[i]);
+    layer = next;
+    layers.push(layer);
+    size = half;
     shift = mul(shift, shift);
-    size >>= 1;
     if (f < FRI_FOLDS - 1) {
-      const tree = new MerkleTree(next.map((v) => [v]));
-      trees.push(tree);
-      friRoots.push(tree.root);
-      t.absorb(tree.root);
+      const h = size >> 1;
+      const leaves = Array.from({ length: h }, (_, i) => [layer[i][0], layer[i][1], layer[i + h][0], layer[i + h][1]]);
+      const tree = new MerkleTree(leaves);
+      friTrees.push(tree);
+      friCaps.push(tree.cap);
+      t.absorbCap(TREE.FRI + f, tree.cap);
     }
   }
-  const finalLayer = layers[FRI_FOLDS];
-  for (const v of finalLayer) t.absorbField(v);
+  const f0 = cosetInterpolate(layer.map((v) => v[0]), shift);
+  const f1 = cosetInterpolate(layer.map((v) => v[1]), shift);
+  for (let i = FINAL_DEGREE; i < size; i++) {
+    if ((f0[i] !== 0n || f1[i] !== 0n) && !opts.allowInvalid) throw new Error("final layer degree too high");
+  }
+  const finalPoly: Ext[] = Array.from({ length: FINAL_DEGREE }, (_, i) => [f0[i], f1[i]] as Ext);
+  t.absorbFinalPoly(finalPoly);
 
-  const queries: QueryOpening[] = [];
-  for (let q = 0; q < NUM_QUERIES; q++) {
-    const index = t.index(D);
-    const ni = (index + BLOWUP) % D;
-    const fri: QueryOpening["fri"] = [];
-    let idx = index;
-    let sz = D;
-    for (let f = 0; f < FRI_FOLDS; f++) {
-      const half = sz >> 1;
-      const i0 = idx % half;
-      const i1 = i0 + half;
-      const tree = trees[f];
-      fri.push({ a: layers[f][i0], b: layers[f][i1], pathA: tree.path(i0), pathB: tree.path(i1) });
-      idx = i0;
-      sz = half;
+  // 6. grinding
+  const tg = performance.now();
+  // same bytes as Transcript.grindHash, with one reused buffer: state || OP.GRIND || u64be(nonce)
+  const buf = new Uint8Array(41);
+  buf.set(t.state, 0);
+  buf[32] = OP.GRIND;
+  let n = 0;
+  let tries = 0;
+  for (;; n++) {
+    tries++;
+    let v = n;
+    for (let k = 40; k >= 33; k--) {
+      buf[k] = v % 256;
+      v = Math.floor(v / 256);
     }
-    queries.push({
-      index,
-      trace: traceRows[index],
-      tracePath: traceTree.path(index),
-      traceNext: traceRows[ni],
-      traceNextPath: traceTree.path(ni),
-      pre: pre.lde[index],
-      prePath: pre.tree.path(index),
-      comp: comp[index],
-      compPath: compTree.path(index),
-      fri,
-    });
+    const lz = leadingZeroBits(keccak256(buf));
+    if (opts.weakGrindingBits !== undefined ? lz >= opts.weakGrindingBits && lz < GRINDING_BITS : lz >= GRINDING_BITS) break;
   }
-  return { batch, traceRoot: traceTree.root, compRoot: compTree.root, friRoots, finalLayer, queries };
+  const nonce = BigInt(n);
+  if (leadingZeroBits(t.grindHash(nonce)) !== leadingZeroBits(keccak256(buf))) throw new Error("grinding encoding");
+  const grindMs = performance.now() - tg;
+  t.absorbNonce(nonce);
+
+  // 7. queries
+  const indices = squeezeQueries(t);
+  if (!indices) throw new Error("query sampling failed");
+  const queries: QueryOpening[] = indices.map((i) => {
+    const fri: FriOpening[] = [];
+    let pos = i; // position in layer 1 (size HALF)
+    for (let f = 0; f < FRI_LAYERS; f++) {
+      const lsize = D >> (f + 1);
+      const h = lsize >> 1;
+      const leaf = pos % h;
+      const l = layers[f + 1];
+      fri.push({ vals: [l[leaf][0], l[leaf][1], l[leaf + h][0], l[leaf + h][1]], path: friTrees[f].path(leaf) });
+      pos = leaf;
+    }
+    return {
+      trace: [...commitLde.map((c) => c[i]), ...commitLde.map((c) => c[i + HALF])],
+      tracePath: traceTree.path(i),
+      pre: [...pre.lde.map((c) => c[i]), ...pre.lde.map((c) => c[i + HALF])],
+      prePath: pre.tree.path(i),
+      quot: [...quotLde.map((c) => c[i]), ...quotLde.map((c) => c[i + HALF])],
+      quotPath: quotTree.path(i),
+      fri,
+    };
+  });
+  lastProveStats = { traceMs, grindMs, totalMs: performance.now() - t0, grindTries: tries };
+  return { batch, traceCap: traceTree.cap, quotCap: quotTree.cap, friCaps, ood, finalPoly, nonce, queries };
 }
 
-export function prove(statement: Statement, witness: Witness): Proof {
-  return proveBatch([statement], [witness]);
+export function prove(statement: Statement, witness: Witness, opts: ProverTestOptions = {}): Proof {
+  return proveBatch([statement], [witness], opts);
 }
 
 // ---------------------------------------------------------------- encoding
-class Writer {
-  parts: Uint8Array[] = [];
-  u8(x: number) { this.parts.push(Uint8Array.of(x)); }
-  u16(x: number) { this.parts.push(Uint8Array.of(x >> 8, x & 0xff)); }
-  f(x: bigint) { this.parts.push(u64be(x)); }
-  b32(x: Uint8Array) { this.parts.push(x); }
-  out() { return concat(this.parts); }
+/** FRI layer f (0-based, committed after fold f) has D >> (f + 1) points and that many / 2 pair leaves. */
+function friDepth(f: number): number {
+  return LOG_HALF - 1 - f;
 }
-const MAGIC = Uint8Array.of(0x53, 0x49, 0x56, 0x31); // "SIV1"
+
+/** Exact encoded size for a batch; the verifier checks it before parsing anything else. */
+export function proofLength(batch: number): number {
+  let header = 4 + 1 + 1;
+  header += 32 * CAP_SIZE * (2 + FRI_LAYERS);
+  header += 16 * oodCount(batch);
+  header += 16 * FINAL_DEGREE;
+  header += 8;
+  const path = (depth: number) => 32 * (depth - CAP_HEIGHT);
+  let perQuery = 8 * 2 * WIDTH * batch + path(LOG_HALF);
+  perQuery += 8 * 2 * PRE_WIDTH + path(LOG_HALF);
+  perQuery += 8 * 2 * CHUNKS * 2 + path(LOG_HALF);
+  for (let f = 0; f < FRI_LAYERS; f++) perQuery += 8 * 4 + path(friDepth(f));
+  return header + NUM_QUERIES * perQuery;
+}
 
 export function encodeProof(p: Proof): Uint8Array {
-  const w = new Writer();
-  w.parts.push(MAGIC);
-  w.u8(p.batch);
-  w.b32(p.traceRoot);
-  w.b32(p.compRoot);
-  for (const r of p.friRoots) w.b32(r);
-  for (const v of p.finalLayer) w.f(v);
+  const parts: Uint8Array[] = [MAGIC_V2, u8(PARAM_ID), u8(p.batch)];
+  const fe = (vals: bigint[]) => vals.forEach((v) => parts.push(u64be(v)));
+  parts.push(...p.traceCap, ...p.quotCap);
+  for (const c of p.friCaps) parts.push(...c);
+  p.ood.forEach((e) => parts.push(extBytes(e)));
+  p.finalPoly.forEach((e) => parts.push(extBytes(e)));
+  parts.push(u64be(p.nonce));
   for (const q of p.queries) {
-    w.u16(q.index);
-    for (const v of q.trace) w.f(v);
-    for (const h of q.tracePath) w.b32(h);
-    for (const v of q.traceNext) w.f(v);
-    for (const h of q.traceNextPath) w.b32(h);
-    for (const v of q.pre) w.f(v);
-    for (const h of q.prePath) w.b32(h);
-    w.f(q.comp);
-    for (const h of q.compPath) w.b32(h);
+    fe(q.trace); parts.push(...q.tracePath);
+    fe(q.pre); parts.push(...q.prePath);
+    fe(q.quot); parts.push(...q.quotPath);
     for (const fr of q.fri) {
-      w.f(fr.a); w.f(fr.b);
-      for (const h of fr.pathA) w.b32(h);
-      for (const h of fr.pathB) w.b32(h);
+      fe(fr.vals); parts.push(...fr.path);
     }
   }
-  return w.out();
+  return concat(parts);
 }
 
 class Reader {
   o = 0;
   constructor(public b: Uint8Array) {}
-  need(n: number) { if (this.o + n > this.b.length) throw new Error("truncated proof"); }
-  u8() { this.need(1); return this.b[this.o++]; }
-  u16() { this.need(2); const v = (this.b[this.o] << 8) | this.b[this.o + 1]; this.o += 2; return v; }
-  f() {
-    this.need(8);
+  f(): bigint {
     const v = bytesToBig(this.b.subarray(this.o, this.o + 8));
     this.o += 8;
     if (v >= P) throw new Error("non-canonical field element");
     return v;
   }
-  b32() { this.need(32); const v = this.b.subarray(this.o, this.o + 32); this.o += 32; return v; }
-  path(n: number) { return Array.from({ length: n }, () => this.b32()); }
+  fs(n: number): bigint[] {
+    return Array.from({ length: n }, () => this.f());
+  }
+  e(): Ext {
+    return [this.f(), this.f()];
+  }
+  b32(): Uint8Array {
+    const v = this.b.slice(this.o, this.o + 32);
+    this.o += 32;
+    return v;
+  }
+  nodes(n: number): Uint8Array[] {
+    return Array.from({ length: n }, () => this.b32());
+  }
+}
+
+function startsWith(b: Uint8Array, m: Uint8Array): boolean {
+  return b.length >= m.length && m.every((x, i) => b[i] === x);
+}
+
+/** Header checks and exact length check. Returns the batch size or a rejection reason. */
+function checkHeader(b: Uint8Array): number | string {
+  if (startsWith(b, MAGIC_V1)) return "v1 proof format is not supported";
+  if (!startsWith(b, MAGIC_V2)) return "bad magic";
+  if (b.length < 6) return "length";
+  if (b[4] !== PARAM_ID) return "unknown parameter set";
+  const batch = b[5];
+  if (batch < 1 || batch > MAX_BATCH) return "bad batch";
+  if (b.length !== proofLength(batch)) return "length";
+  return batch;
 }
 
 export function decodeProof(b: Uint8Array): Proof {
+  const h = checkHeader(b);
+  if (typeof h === "string") throw new Error(h);
+  const batch = h;
   const r = new Reader(b);
-  for (const m of MAGIC) if (r.u8() !== m) throw new Error("bad magic");
-  const batch = r.u8();
-  if (batch < 1 || batch > MAX_BATCH) throw new Error("bad batch");
-  const traceRoot = r.b32();
-  const compRoot = r.b32();
-  const friRoots = Array.from({ length: FRI_FOLDS - 1 }, () => r.b32());
-  const finalLayer = Array.from({ length: FINAL_LEN }, () => r.f());
-  const cols = WIDTH * batch;
+  r.o = 6;
+  const traceCap = r.nodes(CAP_SIZE);
+  const quotCap = r.nodes(CAP_SIZE);
+  const friCaps = Array.from({ length: FRI_LAYERS }, () => r.nodes(CAP_SIZE));
+  const ood = Array.from({ length: oodCount(batch) }, () => r.e());
+  const finalPoly = Array.from({ length: FINAL_DEGREE }, () => r.e());
+  const nonce = bytesToBig(b.subarray(r.o, r.o + 8));
+  r.o += 8;
+  const pathLen = LOG_HALF - CAP_HEIGHT;
   const queries: QueryOpening[] = [];
   for (let q = 0; q < NUM_QUERIES; q++) {
-    const index = r.u16();
-    if (index >= D) throw new Error("query index out of range");
-    const trace = Array.from({ length: cols }, () => r.f());
-    const tracePath = r.path(LOG_D);
-    const traceNext = Array.from({ length: cols }, () => r.f());
-    const traceNextPath = r.path(LOG_D);
-    const pre = Array.from({ length: PRE_WIDTH }, () => r.f());
-    const prePath = r.path(LOG_D);
-    const comp = r.f();
-    const compPath = r.path(LOG_D);
-    const fri: QueryOpening["fri"] = [];
-    let sz = D;
-    for (let f = 0; f < FRI_FOLDS; f++) {
-      const a = r.f(), bb = r.f();
-      const depth = Math.log2(sz);
-      fri.push({ a, b: bb, pathA: r.path(depth), pathB: r.path(depth) });
-      sz >>= 1;
-    }
-    queries.push({ index, trace, tracePath, traceNext, traceNextPath, pre, prePath, comp, compPath, fri });
+    const trace = r.fs(2 * WIDTH * batch);
+    const tracePath = r.nodes(pathLen);
+    const pre = r.fs(2 * PRE_WIDTH);
+    const prePath = r.nodes(pathLen);
+    const quot = r.fs(2 * CHUNKS * 2);
+    const quotPath = r.nodes(pathLen);
+    const fri: FriOpening[] = [];
+    for (let f = 0; f < FRI_LAYERS; f++) fri.push({ vals: r.fs(4), path: r.nodes(friDepth(f) - CAP_HEIGHT) });
+    queries.push({ trace, tracePath, pre, prePath, quot, quotPath, fri });
   }
-  if (r.o !== b.length) throw new Error("trailing bytes");
-  return p_({ batch, traceRoot, compRoot, friRoots, finalLayer, queries });
+  if (r.o !== b.length) throw new Error("length");
+  return { batch, traceCap, quotCap, friCaps, ood, finalPoly, nonce, queries };
 }
-function p_(p: Proof): Proof { return p; }
 
 // ---------------------------------------------------------------- verifier
-export function verifyProofBytes(proof: Uint8Array, statements: Statement[]): boolean {
+export interface VerifyResult {
+  ok: boolean;
+  reason: string;
+}
+const reject = (reason: string): VerifyResult => ({ ok: false, reason });
+
+/** Verifies encoded proof bytes; never throws. */
+export function verifyDetailed(proof: Uint8Array, statements: Statement[]): VerifyResult {
   try {
-    return verifyBatch(decodeProof(proof), statements);
-  } catch {
-    return false;
+    const h = checkHeader(proof);
+    if (typeof h === "string") return reject(h);
+    if (h !== statements.length) return reject("batch size mismatch");
+    let p: Proof;
+    try {
+      p = decodeProof(proof);
+    } catch (e) {
+      return reject(String((e as Error).message));
+    }
+    return verifyBatchDetailed(p, statements);
+  } catch (e) {
+    return reject("error: " + String((e as Error).message));
   }
 }
 
-export function verifyBatch(p: Proof, statements: Statement[]): boolean {
-  try {
-    validateStatements(statements);
-  } catch {
-    return false;
-  }
-  if (p.batch !== statements.length) return false;
+export function verifyProofBytes(proof: Uint8Array, statements: Statement[]): boolean {
+  return verifyDetailed(proof, statements).ok;
+}
+
+export function verifyBatchDetailed(p: Proof, statements: Statement[]): VerifyResult {
+  const batch = p.batch;
+  if (batch < 1 || batch > MAX_BATCH || batch !== statements.length) return reject("batch size mismatch");
+  const pubs: PublicLimbs[] = [];
   for (const s of statements) {
-    const arr = statementArray(s);
-    for (let i = 0; i < 4; i++) if (arr[i] >= P) return false;
+    const pl = publicLimbs(s);
+    if (!pl) return reject("statement");
+    pubs.push(pl);
   }
   const pre = preprocessed();
-  const t = initTranscript(statements, pre.tree.root);
-  t.absorb(p.traceRoot);
-  const alphas = alphasFor(t, p.batch);
-  t.absorb(p.compRoot);
-  const betas: bigint[] = [];
+  const t = new Transcript(pre.tree.root);
+  t.absorbBatch(batch);
+  statements.forEach((s, i) => t.absorbStatement(i, s));
+  t.absorbCap(TREE.TRACE, p.traceCap);
+  const alphaPows = powers(t.squeezeExt(LABEL.ALPHA), NUM_CONSTRAINTS * batch);
+  t.absorbCap(TREE.QUOTIENT, p.quotCap);
+  const z = squeezeZ(t);
+  if (!z) return reject("z");
+  if (p.ood.length !== oodCount(batch)) return reject("length");
+  t.absorbExtValues(p.ood);
+  if (!aliHolds(z, splitOod(p.ood, batch), pubs, alphaPows)) return reject("ali");
+  const deep = deepSetup(t.squeezeExt(LABEL.GAMMA), p.ood, batch, z);
+  const betas: Ext[] = [];
   for (let f = 0; f < FRI_FOLDS; f++) {
-    betas.push(t.challenge());
-    if (f < FRI_FOLDS - 1) t.absorb(p.friRoots[f]);
+    betas.push(t.squeezeExt(LABEL.BETA + f));
+    if (f < FRI_LAYERS) t.absorbCap(TREE.FRI + f, p.friCaps[f]);
   }
-  const c0 = p.finalLayer[0];
-  for (const v of p.finalLayer) {
-    if (v !== c0) return false;
-    t.absorbField(v);
-  }
-  const omegaLde = rootOfUnity(D);
-  const twoInv = inv(2n);
+  t.absorbFinalPoly(p.finalPoly);
+  if (leadingZeroBits(t.grindHash(p.nonce)) < GRINDING_BITS) return reject("grinding");
+  t.absorbNonce(p.nonce);
+  const indices = squeezeQueries(t);
+  if (!indices) return reject("queries");
+
+  const xs = ldePoints();
+  const tw = 2 * WIDTH * batch;
   for (let q = 0; q < NUM_QUERIES; q++) {
     const o = p.queries[q];
-    const index = t.index(D);
-    if (o.index !== index) return false;
-    const ni = (index + BLOWUP) % D;
-    if (!verifyPath(p.traceRoot, index, hashLeaf(o.trace), o.tracePath)) return false;
-    if (!verifyPath(p.traceRoot, ni, hashLeaf(o.traceNext), o.traceNextPath)) return false;
-    if (!verifyPath(pre.tree.root, index, hashLeaf(o.pre), o.prePath)) return false;
-    if (!verifyPath(p.compRoot, index, hashLeaf([o.comp]), o.compPath)) return false;
-    const x = mul(COSET_SHIFT, pow(omegaLde, BigInt(index)));
-    let acc = 0n;
-    for (let b = 0; b < p.batch; b++) {
-      const cur = o.trace.slice(b * WIDTH, (b + 1) * WIDTH);
-      const nxt = o.traceNext.slice(b * WIDTH, (b + 1) * WIDTH);
-      acc = add(acc, compositionAt(cur, nxt, o.pre, statements[b], x, alphas, b * NUM_CONSTRAINTS));
-    }
-    if (acc !== o.comp) return false;
+    const i = indices[q];
+    if (o.trace.length !== tw || o.pre.length !== 2 * PRE_WIDTH || o.quot.length !== 4 * CHUNKS) return reject("length");
+    if (!verifyCapPath(p.traceCap, i, hashLeaf(o.trace), o.tracePath, LOG_HALF)) return reject("merkle trace");
+    if (!verifyCapPath(pre.tree.cap, i, hashLeaf(o.pre), o.prePath, LOG_HALF)) return reject("merkle preprocessed");
+    if (!verifyCapPath(p.quotCap, i, hashLeaf(o.quot), o.quotPath, LOG_HALF)) return reject("merkle quotient");
 
-    // FRI: fold the opened layer values and follow the query index down to the final layer.
-    let idx = index;
-    let sz = D;
-    let shift = COSET_SHIFT;
-    let expected = o.comp;
-    for (let f = 0; f < FRI_FOLDS; f++) {
-      const half = sz >> 1;
-      const i0 = idx % half;
+    // DEEP quotient at x_i and -x_i
+    const x = xs[i];
+    const q2: Ext[] = [0, 1].map((side) => {
+      const px = side === 0 ? x : sub(0n, x);
+      const tr = o.trace.slice(side * WIDTH * batch, (side + 1) * WIDTH * batch);
+      const pr = o.pre.slice(side * PRE_WIDTH, (side + 1) * PRE_WIDTH);
+      const qv = o.quot.slice(side * 2 * CHUNKS, (side + 1) * 2 * CHUNKS);
+      const quot: Ext[] = [0, 1, 2].map((k) => [qv[2 * k], qv[2 * k + 1]] as Ext);
+      return deepAt(deep, tr, pr, quot, einv(esub([px, 0n], z)), einv(esub([px, 0n], deep.gz)));
+    });
+    let value = foldPair(q2[0], q2[1], betas[0], inv(mul(2n, x)));
+
+    // FRI query phase
+    let pos = i;
+    let shift = mul(COSET_SHIFT, COSET_SHIFT);
+    for (let f = 0; f < FRI_LAYERS; f++) {
+      const lsize = D >> (f + 1);
+      const h = lsize >> 1;
+      const leaf = pos % h;
       const fr = o.fri[f];
-      const a = fr.a, b = fr.b;
-      const root = f === 0 ? p.compRoot : p.friRoots[f - 1];
-      if (!verifyPath(root, i0, hashLeaf([a]), fr.pathA)) return false;
-      if (!verifyPath(root, i0 + half, hashLeaf([b]), fr.pathB)) return false;
-      const current = idx < half ? a : b;
-      if (current !== expected) return false;
-      const xx = mul(shift, pow(rootOfUnity(sz), BigInt(i0)));
-      const even = mul(add(a, b), twoInv);
-      const odd = mul(sub(a, b), inv(mul(2n, xx)));
-      expected = add(even, mul(betas[f], odd));
-      idx = i0;
-      sz = half;
+      if (fr.vals.length !== 4) return reject("length");
+      if (!verifyCapPath(p.friCaps[f], leaf, hashLeaf(fr.vals), fr.path, friDepth(f))) return reject("merkle fri " + (f + 1));
+      const a: Ext = [fr.vals[0], fr.vals[1]];
+      const b: Ext = [fr.vals[2], fr.vals[3]];
+      if (!eeq(value, pos < h ? a : b)) return reject("fri fold " + (f + 1));
+      const xf = mul(shift, pow(rootOfUnity(lsize), BigInt(leaf)));
+      value = foldPair(a, b, betas[f + 1], inv(mul(2n, xf)));
+      pos = leaf;
       shift = mul(shift, shift);
     }
-    if (sz !== FINAL_LEN) return false;
-    if (expected !== p.finalLayer[idx]) return false;
+    const finalSize = D >> FRI_FOLDS;
+    if (pos >= finalSize) return reject("fri final");
+    const xFinal = mul(shift, pow(rootOfUnity(finalSize), BigInt(pos)));
+    if (!eeq(value, evalExtPoly(p.finalPoly, [xFinal, 0n]))) return reject("fri final");
   }
-  return true;
+  return { ok: true, reason: "ok" };
 }
+
