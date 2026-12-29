@@ -9,6 +9,10 @@ optimizer = true
 optimizer_runs = 10000
 via_ir = true
 fs_permissions = [{ access = "read", path = "./" }]
+# Match the halmos build flags (--ast --extra-output storageLayout metadata) so halmos
+# reuses the forge build cache instead of a full via_ir recompile.
+ast = true
+extra_output = ["storageLayout", "metadata"]
 
 [fuzz]
 runs = 256

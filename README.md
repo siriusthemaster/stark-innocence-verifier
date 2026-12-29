@@ -25,7 +25,7 @@ The AIR proves knowledge of `(nullifier, secret, value, state path, association 
 
 ## Format status
 
-The TypeScript SDK in `protocol/sdk` implements proof format v2 (`SIV2`, parameter set SIV2-A, see `docs/v2-parameters.md`): Poseidon2 width 12 with 4-element digests, challenges in the Goldilocks quadratic extension, DEEP-ALI so that every committed column is bound to low degree, and a 20-bit grinding nonce. The SDK rejects v1 (`SIV1`) proofs. The Solidity verifier and the parameter and gas tables below still describe v1 until the v2 Solidity verifier lands; v2 SDK fixtures are in `protocol/contracts/test/fixtures/stark_v2_proofs.json`.
+The TypeScript SDK in `protocol/sdk` implements proof format v2 (`SIV2`, parameter set SIV2-A, see `docs/v2-parameters.md`): Poseidon2 width 12 with 4-element digests, challenges in the Goldilocks quadratic extension, DEEP-ALI so that every committed column is bound to low degree, and a 20-bit grinding nonce. The SDK rejects v1 (`SIV1`) proofs. `protocol/contracts/src/StarkInnocenceVerifier.sol` verifies v2 proofs, accepts exactly the SDK fixtures in `protocol/contracts/test/fixtures/stark_v2_proofs.json` and rejects v1 proofs; measured v2 gas is in `docs/v2-parameters.md`. The parameter and gas tables below still describe v1 until the integration step replaces them.
 
 ## Parameters
 

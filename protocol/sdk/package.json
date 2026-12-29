@@ -5,6 +5,8 @@
   "scripts": {
     "test": "node --experimental-transform-types --test test/*.test.ts",
     "fixtures": "node --experimental-transform-types generate-fixtures.ts",
-    "fixtures:check": "node --experimental-transform-types generate-fixtures.ts --check"
+    "fixtures:check": "node --experimental-transform-types generate-fixtures.ts --check",
+    "vectors": "node --experimental-transform-types generate-mutations.ts",
+    "vectors:check": "node --experimental-transform-types generate-mutations.ts --check"
   }
 }

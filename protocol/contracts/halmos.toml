@@ -1,0 +1,6 @@
+[global]
+# Only the symbolic suite. The forge invariant suite uses deployCode, which halmos does not support.
+match-contract = "^StarkV2HalmosTest$"
+loop = 16
+# Symbolic proof bytes of these lengths: short inputs plus every exact v2 length and its neighbours.
+default-bytes-lengths = "0,6,65,1024,87805,87806,87807,107933,107934,107935,128061,128062,128063"

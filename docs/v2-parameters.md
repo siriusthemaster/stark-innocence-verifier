@@ -1,6 +1,6 @@
 # stark-innocence-verifier v2 parameters (draft)
 
-Status: the SDK prover and verifier for SIV2-A exist in `protocol/sdk` (see "SDK implementation" below). The Solidity verifier is still v1, so every v2 gas figure here is still MODEL.
+Status: the SDK prover and verifier for SIV2-A exist in `protocol/sdk` (see "SDK implementation" below), and the Solidity verifier `protocol/contracts/src/StarkInnocenceVerifier.sol` verifies SIV2-A (see "Solidity verifier" below). The size and gas section keeps the MODEL figures for comparison; the measured figures are in the Solidity section.
 
 Labels used below:
 
@@ -223,6 +223,25 @@ Implementation notes:
 
 - The composition is evaluated on the full 4096-point coset and interpolated; the prover checks that its degree is below 3N and that the last FRI layer has degree below 8.
 - S-box registers of lanes 1 to 11 in partial rounds, and every column on the padding rows, are not constrained by the AIR, but they are committed and bound to degree below N by the DEEP quotient. The SDK tests reject proofs whose committed trace column is not low degree (random values, the honest column plus a Z_H multiple that agrees on all 512 rows, and a single changed LDE point) while every algebraic check is kept consistent.
+
+## Solidity verifier (MEASURED)
+
+`StarkInnocenceVerifier` implements the verifier flow above for batch 1 to 3. It checks the exact proof length for the batch before reading anything else, reads every value straight from calldata, hashes transcript inputs, leaves and Merkle nodes in scratch memory, evaluates the AIR once at z in the extension field, sums the DEEP columns per query with lazy reduction, and needs one field inversion per query (1 / (x - z), 1 / (-x - z), 1 / (x - g z), 1 / (-x - g z) and 1 / x in one batch; every FRI layer point follows from 1 / x by squaring). It calls no precompile.
+
+Agreement with the SDK: the verifier accepts the four SDK fixtures, and returns the SDK verdict on 164 deterministic mutation vectors (every proof section, non-canonical elements, lengths, statements, batch order) and on 4 adversarial proofs from the SDK prover test hooks (trace columns that are not low degree, weak grinding). The vectors come from `protocol/sdk/generate-mutations.ts` (`npm run vectors`, `npm run vectors:check`).
+
+Gas, measured locally (forge 1.10.1, solc 0.8.28, via_ir, optimizer 10000 runs, cancun) on the SDK fixtures. Transaction gas = 21,000 + call data (4 per zero byte, 16 per non-zero byte) + execution, or the EIP-7623 floor if higher (it is not higher for any row). The same single, batch 2 and batch 3 calls sent as transactions to a local anvil node gave the same receipt gas. "All non-zero" prices every call data byte at 16.
+
+| Call | Proof bytes | Call data bytes | Execution gas | Transaction gas | All non-zero | Headroom under 16,777,216 |
+| --- | --- | --- | --- | --- | --- | --- |
+| verify single | 87,806 | 88,036 | 2,518,301 | 3,929,421 | 3,947,877 | 12,829,339 |
+| verifyBatch 2 | 107,934 | 108,388 | 3,376,245 | 5,111,221 | 5,131,453 | 11,645,763 |
+| verifyBatch 3 | 128,062 | 128,676 | 4,231,114 | 6,288,958 | 6,310,930 | 10,466,286 |
+| sweep through StarkSweepBench | 87,806 | 88,100 | 2,649,948 | 4,061,336 | 4,080,548 | 12,696,668 |
+
+All four are below the EIP-7825 cap of 16,777,216 with more than 10M of headroom, and below the MODEL figures above. Batch 4 is not accepted (MAX_BATCH = 3), as decided above.
+
+Halmos checks (`halmos` in `protocol/contracts`): exact length formula, header and verify rejection for every symbolic proof of a wrong length (lengths 0, 6, 65, 1024 and each exact length and its neighbours), statement canonicality (digest limbs below p, value below 2^128), extension value reads accepted only when both coordinates are below p, squeezed challenges canonical, query indices in range, extension add and sub canonical.
 
 ## Out of scope for v2
 

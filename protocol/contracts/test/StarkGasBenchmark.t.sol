@@ -1,58 +1,102 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {Test} from "forge-std/Test.sol";
-import {StarkInnocenceVerifier} from "../src/StarkInnocenceVerifier.sol";
+import {Vm} from "forge-std/Vm.sol";
+import {V2Fixtures} from "./V2Fixtures.sol";
 import {StarkSweepBench} from "../src/StarkSweepBench.sol";
+import {IInnocenceVerifier} from "../src/interfaces/IInnocenceVerifier.sol";
 
-contract StarkGasBenchmarkTest is Test {
-    function test_gas_benchmarks() public {
-        StarkInnocenceVerifier v = new StarkInnocenceVerifier();
-        string memory json = vm.readFile("test/fixtures/stark_proofs.json");
-        bytes memory proof = vm.parseJsonBytes(json, ".single.proof");
-        uint256[] memory s = vm.parseJsonUintArray(json, ".single.statement");
-        uint256[5] memory st = [s[0], s[1], s[2], s[3], s[4]];
+/// @dev Gas of the v2 verifier on the SDK fixtures, against the EIP-7825 transaction gas cap.
+///      For a call from the test contract, forge reports in vm.lastFrameGas().gasTotalUsed the transaction
+///      gas 21,000 + call data (4 per zero byte, 16 per non-zero byte) + execution, without the EIP-7623
+///      floor; it equals the receipt gasUsed of the same call sent to a local anvil node. Transaction gas
+///      here is the larger of that and the EIP-7623 floor 21,000 + 10 per zero byte + 40 per non-zero byte.
+///      The conservative figure prices every call data byte as non-zero.
+contract StarkGasBenchmarkTest is V2Fixtures {
+    uint256 internal constant TX_GAS_CAP = 16_777_216;
+    uint256 internal constant TX_BASE = 21_000;
 
-        uint256 g = gasleft();
-        bool ok = v.verify(proof, st);
-        uint256 single = g - gasleft();
-        assertTrue(ok);
+    struct Tx {
+        uint256 exec;
+        uint256 callBytes;
+        uint256 txGas;
+        uint256 txGasAllNonZero;
+    }
 
-        bytes memory bp = vm.parseJsonBytes(json, ".batch.proof");
-        uint256[5][] memory bs = new uint256[5][](3);
-        for (uint256 i = 0; i < 3; i++) {
-            uint256[] memory row = vm.parseJsonUintArray(json, string.concat(".batch.statements[", vm.toString(i), "]"));
-            bs[i] = [row[0], row[1], row[2], row[3], row[4]];
+    function setUp() public {
+        _loadFixtures();
+    }
+
+    function _txGas(bytes memory data, uint256 used) internal pure returns (Tx memory t) {
+        uint256 zeros = 0;
+        for (uint256 i = 0; i < data.length; i++) {
+            if (data[i] == 0) zeros++;
         }
-        g = gasleft();
-        ok = v.verifyBatch(bp, bs);
-        uint256 batch = g - gasleft();
-        assertTrue(ok);
+        uint256 nonZero = data.length - zeros;
+        uint256 exec = used - TX_BASE - 4 * zeros - 16 * nonZero;
+        uint256 standard = 4 * zeros + 16 * nonZero + exec;
+        uint256 floor = 10 * (zeros + 4 * nonZero);
+        t.exec = exec;
+        t.callBytes = data.length;
+        t.txGas = TX_BASE + (standard > floor ? standard : floor);
+        uint256 worst = 16 * data.length + exec;
+        uint256 worstFloor = 40 * data.length;
+        t.txGasAllNonZero = TX_BASE + (worst > worstFloor ? worst : worstFloor);
+    }
 
-        StarkSweepBench h = new StarkSweepBench(address(v));
-        bytes memory sp = vm.parseJsonBytes(json, ".sweep.proof");
-        uint256[] memory ss = vm.parseJsonUintArray(json, ".sweep.statement");
-        h.registerRoots(ss[0], ss[1]);
-        vm.deal(address(h), ss[3]);
+    function _call(address to, bytes memory data) internal returns (Tx memory) {
+        (bool ok, bytes memory ret) = to.call(data);
+        Vm.Gas memory g = vm.lastFrameGas();
+        assertTrue(ok, "call reverted");
+        if (ret.length == 32) assertEq(abi.decode(ret, (uint256)), 1, "verifier returned false");
+        return _txGas(data, g.gasTotalUsed);
+    }
+
+    function _log(string memory name, Tx memory t) internal {
+        emit log_named_uint(string.concat(name, " execution gas"), t.exec);
+        emit log_named_uint(string.concat(name, " call data bytes"), t.callBytes);
+        emit log_named_uint(string.concat(name, " transaction gas"), t.txGas);
+        emit log_named_uint(string.concat(name, " transaction gas, all bytes non-zero"), t.txGasAllNonZero);
+        emit log_named_uint(string.concat(name, " headroom under the cap"), TX_GAS_CAP - t.txGasAllNonZero);
+        assertLt(t.txGas, TX_GAS_CAP, name);
+        assertLt(t.txGasAllNonZero, TX_GAS_CAP, name);
+    }
+
+    function test_gas_singleVerify() public {
+        Tx memory t = _call(address(v), abi.encodeCall(IInnocenceVerifier.verify, (proof1, st1)));
+        _log("single verify", t);
+    }
+
+    function test_gas_batch2() public {
+        Tx memory t = _call(address(v), abi.encodeCall(v.verifyBatch, (proof2, _copy(st2))));
+        _log("verifyBatch 2", t);
+        emit log_named_uint("verifyBatch 2 transaction gas per statement", t.txGas / 2);
+    }
+
+    function test_gas_batch3() public {
+        Tx memory t = _call(address(v), abi.encodeCall(v.verifyBatch, (proof3, _copy(st3))));
+        _log("verifyBatch 3", t);
+        emit log_named_uint("verifyBatch 3 transaction gas per statement", t.txGas / 3);
+    }
+
+    function test_gas_sweep() public {
+        string memory json = vm.readFile(FIXTURES);
+        address where = vm.parseJsonAddress(json, ".sweep.harness");
+        deployCodeTo("StarkSweepBench.sol:StarkSweepBench", abi.encode(address(v)), where);
+        StarkSweepBench h = StarkSweepBench(payable(where));
+        h.registerRoots(sweepSt[0], sweepSt[1]);
+        vm.deal(where, sweepSt[3]);
         StarkSweepBench.SweepParams memory p = StarkSweepBench.SweepParams({
-            stateRoot: ss[0],
-            aspRoot: ss[1],
-            nullifierHash: ss[2],
-            value: ss[3],
+            stateRoot: sweepSt[0],
+            aspRoot: sweepSt[1],
+            nullifierHash: sweepSt[2],
+            value: sweepSt[3],
             recipient: payable(address(0xBEEF)),
             relayer: payable(address(0xdEa0)),
             relayerFee: 3
         });
-        g = gasleft();
-        h.sweepWithInnocenceProof(sp, p);
-        uint256 sweep = g - gasleft();
-
-        emit log_named_uint("single verifyProof gas", single);
-        emit log_named_uint("batch verifyBatch gas (3 statements)", batch);
-        emit log_named_uint("batch amortized per statement gas", batch / 3);
-        emit log_named_uint("pool sweep via StarkInnocenceVerifier gas", sweep);
-        emit log_named_uint("Groth16 reference sweep gas", 407983);
-        emit log_named_uint("single proof bytes", proof.length);
-        emit log_named_uint("batch proof bytes", bp.length);
+        Tx memory t = _call(where, abi.encodeCall(h.sweepWithInnocenceProof, (sweepProof, p)));
+        assertTrue(h.nullifierSpent(sweepSt[2]));
+        _log("pool sweep", t);
     }
 }

@@ -38,7 +38,9 @@ contract VerifierHandler is Test {
         field = bound(field, 0, 4);
         delta = bound(delta, 1, type(uint128).max);
         uint256[5] memory bad = statement;
-        bad[field] += delta;
+        unchecked {
+            bad[field] += delta;
+        }
         if (V.verify(proof, bad)) acceptedInvalid++;
     }
 }
@@ -48,7 +50,7 @@ contract StarkInnocenceVerifierInvariantTest is StdInvariant, Test {
 
     function setUp() public {
         StarkInnocenceVerifier v = new StarkInnocenceVerifier();
-        string memory json = vm.readFile("test/fixtures/stark_proofs.json");
+        string memory json = vm.readFile("test/fixtures/stark_v2_proofs.json");
         bytes memory proof = vm.parseJsonBytes(json, ".single.proof");
         uint256[] memory s = vm.parseJsonUintArray(json, ".single.statement");
         handler = new VerifierHandler(v, proof, [s[0], s[1], s[2], s[3], s[4]]);
