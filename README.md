@@ -83,3 +83,9 @@ cd protocol/contracts && slither . --fail-high
 - `protocol/sdk` TypeScript FRI/STARK prover and verifier
 - `protocol/contracts` `StarkInnocenceVerifier.sol` and `StarkSweepBench.sol`
 - `protocol/docs/ethresearch-draft.md` research note
+
+## Prototype Security Bounds and What Proofs and Tests Do Not Cover
+
+- **64-bit Goldilocks digest birthday bound (design limitation):** This prototype AIR represents Poseidon2 hash outputs (commitments, Merkle nodes, and nullifier hashes) as a **single 64-bit Goldilocks field element**. By the birthday bound, finding a collision over nullifiers or commitments requires approximately `1.25 * 2^32` hash evaluations, which is far below production 128-bit collision resistance and would allow two openings of one commitment (double withdraw). In addition, the prototype Poseidon2 permutation uses 8 partial rounds (algebraic degree ~2^45, below production recommendations). **Do not deploy this 64-bit single-element AIR to mainnet with real value**; production deployment requires upgrading the AIR, prover, and verifier to multi-element (4 x 64-bit = 256-bit) digests and full round counts.
+- **FRI low-degree scope:** FRI checks the composed constraint polynomial; trace columns 7..20 are not independently batched into FRI (DEEP-ALI or explicit trace-column batching is required for production soundness).
+- **Soundness:** Query count alone does not capture Goldilocks field-size terms (~2^-53 per FRI fold round and batching error) or grinding resistance.

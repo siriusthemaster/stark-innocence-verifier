@@ -22,6 +22,8 @@ import {IInnocenceVerifier} from "./interfaces/IInnocenceVerifier.sol";
 ///
 ///      stateRoot, aspRoot, nullifierHash and withdrawnValue must be canonical Goldilocks elements (< p); otherwise verify returns false. contextHash may be any uint256.
 ///      Malformed proofs return false and never revert.
+/// @notice PROTOTYPE ONLY (64-bit single Goldilocks element digests: ~1.25 * 2^32 birthday collision bound;
+///         8 partial Poseidon2 rounds). Not suitable for production value without migrating to 4-element (256-bit) digests.
 contract StarkInnocenceVerifier is IInnocenceVerifier {
     uint256 internal constant P = 0xFFFFFFFF00000001;
     uint256 internal constant N = 256;

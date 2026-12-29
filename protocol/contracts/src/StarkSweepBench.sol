@@ -26,6 +26,7 @@ contract StarkSweepBench {
     }
 
     IInnocenceVerifier public immutable VERIFIER;
+    address public immutable OWNER;
     mapping(uint256 => bool) public knownStateRoot;
     mapping(uint256 => bool) public knownAspRoot;
     mapping(uint256 => bool) public nullifierSpent;
@@ -36,14 +37,17 @@ contract StarkSweepBench {
     error InvalidAspRoot();
     error TransferFailed();
     error BadParams();
+    error NotOwner();
 
     constructor(address verifier) {
         VERIFIER = IInnocenceVerifier(verifier);
+        OWNER = msg.sender;
     }
 
     receive() external payable {}
 
     function registerRoots(uint256 stateRoot, uint256 aspRoot) external {
+        if (msg.sender != OWNER) revert NotOwner();
         knownStateRoot[stateRoot] = true;
         knownAspRoot[aspRoot] = true;
     }
